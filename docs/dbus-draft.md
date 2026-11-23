@@ -1,0 +1,468 @@
+# D-Bus API for Noctalia: draft
+
+Status: draft, lane C. Files: `docs/dbus-draft.md`,
+`modules/proxy-suite/dbus-interface.nix`, `scripts/proxy-dbus-stub.py`.
+
+Nothing here is imported yet. `options/default.nix` is owned by another lane; the module
+becomes live when that file imports `./dbus-interface.nix` (or a local module does).
+
+The decision behind this draft: a Noctalia plugin should not scrape `proxy-ctl` text. A
+D-Bus service gives it one typed, versioned, event-driven interface, and keeps the
+root-only pieces (systemctl, TUN inventory, outbound endpoints) behind one small daemon.
+
+```
+Noctalia / QML  --D-Bus-->  io.github.FUFSoB.ProxySuite  --+--> proxy-ctl (status, actions)
+                                                          +--> /run/proxy-suite-*/outbounds.json
+                                                          +--> /run/proxy-suite-*/outbound-endpoints.json
+```
+
+## Bus, object and interface
+
+| Item | Value |
+|---|---|
+| Bus | `system` by default. `session` for rootless hosts and for the stub. |
+| Bus name | `io.github.FUFSoB.ProxySuite` |
+| Object path | `/io/github/FUFSoB/ProxySuite` |
+| Interface | `io.github.FUFSoB.ProxySuite` |
+| Schema | `SchemaVersion = 1` (property and every JSON payload) |
+
+The daemon runs as root on the system bus. Root is needed to run `systemctl` and to read
+the root-only runtime files: `outbounds.json` and `outbound-endpoints.json` under
+`/run/proxy-suite-*`. It never reads proxy credentials for the bus and never sends a secret
+over D-Bus; see [Permissions](#permissions).
+
+A session-bus instance (home-manager, nix-on-droid, or the stub) is the same interface with
+the same methods. There the caller is already the only user, so scope checks collapse to
+"allowed"; rootless hosts have no privileged toggles to offer.
+
+### Introspection
+
+```xml
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="io.github.FUFSoB.ProxySuite">
+    <property name="SchemaVersion" type="u" access="read"/>
+    <property name="StatusJson" type="s" access="read"/>
+    <property name="OutboundsJson" type="s" access="read"/>
+    <property name="Capabilities" type="as" access="read"/>
+
+    <method name="Status">
+      <arg name="json" type="s" direction="out"/>
+    </method>
+    <method name="Outbounds">
+      <arg name="json" type="s" direction="out"/>
+    </method>
+    <method name="Test">
+      <arg name="tags" type="as" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+    </method>
+    <method name="Pin">
+      <arg name="tag" type="s" direction="in"/>
+      <arg name="group" type="s" direction="in"/>
+    </method>
+    <method name="SetMode">
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="SetTun">
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
+    <method name="SetProxy">
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
+    <method name="SetZapret">
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
+  </interface>
+
+  <interface name="org.freedesktop.DBus.Properties">
+    <signal name="PropertiesChanged">
+      <arg name="interface" type="s"/>
+      <arg name="changed_properties" type="a{sv}"/>
+      <arg name="invalidated_properties" type="as"/>
+    </signal>
+  </interface>
+</node>
+```
+
+Methods return the same data as their property, refreshed. The properties are the cache the
+signal announces; a plugin may either call `Status()` on demand or read `StatusJson` and wait
+for `PropertiesChanged`.
+
+Every JSON-returning method returns an object with `schemaVersion` first. Unknown fields are
+ignored; a missing field is `null`, not an error. Nested data is plain JSON in a D-Bus string,
+not `a{sv}`: QML's D-Bus bridge handles strings natively and keeps optional fields without a
+variant type explosion.
+
+## Methods
+
+### `Status() -> s`
+
+Snapshot of what runs. `status` is exactly `proxy-ctl status --json`; the wrapper adds the
+schema and the time.
+
+```json
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-23T10:00:00Z",
+  "source": { "command": "proxy-ctl status --json" },
+  "status": {
+    "proxy": { "available": true, "active": true },
+    "tproxy": { "available": true, "active": false },
+    "tun": { "available": true, "active": false },
+    "killswitch": { "available": true, "active": false },
+    "zapret": { "available": true, "active": true, "learned": 12 },
+    "awg": { "available": false, "profiles": [], "active": "" },
+    "route_mode": { "available": true, "current": "blacklist", "default": "blacklist" },
+    "subscription_update": { "available": true, "state": "inactive" },
+    "units": { "proxy-suite-socks.service": "active" },
+    "failed": [],
+    "overall": { "base": "active", "badge": "", "label": "Proxy + zapret" },
+    "outbound": "home",
+    "autoproxy": "42 routed, 0 queued"
+  }
+}
+```
+
+The shape of `status` is owned by `proxy_ctl._status_snapshot()`; this API promises not to
+rename its keys. If it ever has to, the D-Bus schema version moves with it.
+
+### `Outbounds() -> s`
+
+The rows the Outbounds tab shows, plus all inventories the daemon can read. `rows` is the
+first element of `proxy-ctl status --tab outbounds`; `summary` is the second.
+
+```json
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-23T10:00:00Z",
+  "backend": "socks",
+  "rows": [
+    {
+      "key": "home",
+      "tag": "home",
+      "name": "home",
+      "depth": 0,
+      "parent": "",
+      "group": true,
+      "mark": "*",
+      "source": "group: failover",
+      "notes": "pinned home-1",
+      "reputation": "-",
+      "runtime": false,
+      "disabled": false
+    }
+  ],
+  "summary": "Selection: failover   Pinned: home-1   Current: home-1",
+  "inventories": {
+    "socks": { "tags": ["proxy"], "top": ["home"], "pinned": "home-1", "selection": "failover", "url": "https://www.gstatic.com/generate_204" },
+    "tun": null,
+    "perAppTun": null
+  }
+}
+```
+
+`backend` is `socks` when the local proxy is the running backend, `tun` when only TUN is up
+(the CLI still reads the socks inventory; this API reads the TUN one), and `none` when
+neither inventory exists. Inventory objects carry no credentials: tags, sources, detours,
+groups, the pin, the test URL. `tun` and `perAppTun` are `null` when the file is absent.
+
+### `Test(tags: as) -> s`
+
+A TCP-connect timing for each tag, from this host to the outbound's own server. There is no
+Clash API and no broker: the daemon reads `outbound-endpoints.json` next to the inventory
+(`{ "home-1": { "server": "203.0.113.10", "port": 443, "network": "tcp" } }`) and
+times `connect(2)`. An empty list means every non-group exit tag in the current inventory.
+
+```json
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-23T10:00:00Z",
+  "url": "https://www.gstatic.com/generate_204",
+  "timeoutMs": 3000,
+  "source": "tcp-ping",
+  "degraded": false,
+  "results": {
+    "home-1": { "pingMs": 24, "delayMs": null, "error": null },
+    "home-2": { "pingMs": null, "delayMs": null, "error": "timeout" },
+    "home-3": { "pingMs": null, "delayMs": null, "error": "udp" }
+  }
+}
+```
+
+`source` is `tcp-ping` or `unavailable`. `pingMs` is the TCP handshake time; `delayMs` is
+always `null` in schema 1, because this API deliberately has no URL-delay probe. An error
+is one of `timeout`, `refused`, `failed`, `no-dns`, `no-endpoint`, `udp` (QUIC, WireGuard
+and mKCP have no TCP handshake), `is-a-group`, or `endpoints-unavailable`.
+
+`degraded` is `true` when no `outbound-endpoints.json` could be read. Results are then
+per-tag `endpoints-unavailable`, not an exception: a TUN-only host is the expected case
+today, because only the socks start script writes that file. `url` is the inventory's test
+URL, reported for parity with the CLI; the TCP ping does not dial it. This method never
+returns a D-Bus error for a per-tag failure; only an invalid argument does.
+
+There is deliberately no `TestDownload`: the download test needs a loopback listener and
+switches the shared selector, which is too stateful for a desktop widget, and it would
+need the Clash API. Use `proxy-ctl proxy outbounds test <tag> --download` for that.
+
+### `Pin(tag: s, group: s)`
+
+Two arguments, mapping one-to-one onto `proxy-ctl proxy pin <tag> --in <group>`:
+
+| `tag` | `group` | Effect | CLI |
+|---|---|---|---|
+| set | `""` | pin a top-level outbound | `proxy pin <tag>` |
+| set | set | pin a member inside a group | `proxy pin <tag> --in <group>` |
+| `""` | `""` | unpin everything | `proxy unpin` |
+| `""` | set | unpin the group | `proxy unpin --in <group>` |
+
+Tags and groups cannot contain `/`. There is no slash form: a call shaped like the old
+`Pin("home/home-1")`, or any tag/group containing `/`, is rejected with their `InvalidArgs`
+message. A single-string call is also a signature mismatch at the bus (`ss` expected), so an
+old client fails loudly instead of pinning something surprising.
+
+The call returns when systemd accepted the pin unit, not necessarily when the backend
+switched. The next `PropertiesChanged` carries the new `StatusJson`/`OutboundsJson`.
+
+### `SetMode(mode: s)`
+
+`default`, `whitelist`, `blacklist`, `all-proxy` or `all-bypass`, as `proxy-ctl proxy
+mode`. `default` removes the runtime override and returns to the Nix-configured default.
+
+### `SetTun(enabled: b)`
+
+Starts or stops `proxy-suite-tun.service`; on `false` the kill switch is lifted the way
+`proxy-ctl proxy tun off` does. `SetProxy(true)` starts `proxy-suite-socks.service`;
+`SetProxy(false)` stops the local proxy, TUN and TProxy and lifts the kill switch, matching
+`proxy-ctl proxy off`. `SetZapret` toggles `proxy-suite-zapret.service`.
+
+The three `Set*` methods are idempotent: setting the current state succeeds without
+restarting anything.
+
+### Errors
+
+| Name | When |
+|---|---|
+| `org.freedesktop.DBus.Error.InvalidArgs` | unknown mode, empty tag where one is required, tag grammar |
+| `org.freedesktop.DBus.Error.AccessDenied` | caller lacks the scope or is in no userControl group |
+| `io.github.FUFSoB.ProxySuite.Error.Failed` | systemd or the backend refused the action; message says which |
+| `io.github.FUFSoB.ProxySuite.Error.Unavailable` | the daemon is up but the proxy is not enabled/running |
+
+## Signals
+
+The standard `org.freedesktop.DBus.Properties.PropertiesChanged` is emitted on the object
+path when a cached snapshot changes:
+
+```
+path:      /io/github/FUFSoB/ProxySuite
+interface: org.freedesktop.DBus.Properties
+signal:    PropertiesChanged(s, a{sv}, as)
+args:      ("io.github.FUFSoB.ProxySuite",
+            {"StatusJson": <s>, "OutboundsJson": <s>},
+            ["Capabilities"])
+```
+
+Only changed properties are listed. `Capabilities` changes when a service or backend starts
+or stops, and is invalidated (`as`) rather than re-sent. There is one signal, not a custom
+event per action: the payloads are snapshots, so a missed batch is repaired by the next one.
+
+Sources of change: unit states (`systemctl show`), `/run/proxy-suite/route-mode`,
+`/run/proxy-suite-*/outbounds.json` (inotify), and a `refreshInterval` poll as the safety
+net. Polling alone is enough for a first version; inotify only shortens latency.
+
+The daemon does not emit at a higher rate than `refreshInterval` (default 5 s), and never
+emits an identical payload.
+
+## Mapping to existing pieces
+
+| D-Bus | Existing implementation | Notes |
+|---|---|---|
+| `Status` | `proxy-ctl status --json` -> `proxy_ctl._status_snapshot()` | Units via `systemctl show`; route mode from `/run/proxy-suite/route-mode`; outbound and groups from the runtime inventory proxy-ctl already reads; autoProxy and zapret state files. |
+| `Outbounds` | `proxy-ctl status --tab outbounds` -> `proxy_model.outbound_rows()` | Rows plus `summary`. Merge the inventories below for TUN-only. |
+| `Test` | TCP connect to `outbound-endpoints.json` (the file `proxy-ctl proxy outbounds test --ping` reads) | No Clash API, no broker, no secret. Per-tag degraded result when the endpoints file is absent. |
+| `Pin` | `proxy-ctl proxy pin <tag> [--in <group>]` / `proxy unpin [--in <group>]` | Scope `routing`. The two D-Bus arguments are the CLI's tag and `--in` group; the old slash form is rejected. |
+| `SetMode` | `proxy-suite-route-mode@<mode>.service` | Scope `routing`. `default` is the `default` instance. |
+| `SetTun` | start/stop `proxy-suite-tun.service` (+ kill-switch stop) | Scope `services`. |
+| `SetProxy` | start/stop `proxy-suite-socks.service`, and TProxy/TUN on `off` | Scope `services`. |
+| `SetZapret` | start/stop `proxy-suite-zapret.service` | Scope `services`; the `zapret` scope is for learned sites and cutoff, not the service. |
+| `PropertiesChanged` | poll + inotify of the files above | Never from the journal. |
+
+### Inventories
+
+There are three runtime inventories, all written atomically (`.tmp` then `mv`) by the start
+scripts and all world-readable (mode 0644):
+
+| File | Backend | Read by |
+|---|---|---|
+| `/run/proxy-suite-socks/outbounds.json` | local proxy (socks; also feeds TProxy) | `proxy-ctl` (`OUTBOUND_INVENTORY_FILE`) |
+| `/run/proxy-suite-tun/outbounds.json` | global TUN | nothing in the CLI today |
+| `/run/proxy-suite-per-app-tun/outbounds.json` | per-app TUN | nothing in the CLI today |
+
+Each has the same shape:
+
+```json
+{
+  "tags": ["home", "home-1"],
+  "sources": { "home": "group", "home-1": "sub:main" },
+  "pinned": "home-1",
+  "selection": "failover",
+  "detours": {},
+  "excluded": [],
+  "disabled": [],
+  "groups": { "home": { "strategy": "failover", "members": ["home-1"], "pinned": "" } },
+  "top": ["home"],
+  "priority": {},
+  "url": "https://www.gstatic.com/generate_204"
+}
+```
+
+The daemon reads all three, but presents one `rows` list: the socks inventory when the local
+proxy is up; otherwise the TUN inventory, with `backend: "tun"`. The per-app inventory is
+always only in `inventories.perAppTun`. This makes the Noctalia plugin work on a TUN-only
+machine without teaching it that the CLI reads a different file.
+
+### Runtime files the daemon reads
+
+- `/run/proxy-suite-*/outbounds.json` — tags, groups, pin and test URL. It is the source of
+  truth for `Outbounds` and the list `Test` walks.
+- `/run/proxy-suite-*/outbound-endpoints.json` —
+  `{tag: {server, port, network}}`, written by the socks start script (mode 0600, or 0640
+  for the userControl group). `Test` times a TCP connect to these servers; nothing else
+  uses the file.
+- `/run/proxy-suite/route-mode`, the zapret and autoProxy state files, and
+  `systemctl show` for the rest of `Status`.
+
+There is no Clash API client in the daemon, no broker and no secret file. The endpoints
+file carries destination addresses, not credentials, but it is still root-only because it
+maps every outbound to its server; the daemon reads it as root and exposes only timings
+over D-Bus. It never accepts a caller-supplied URL or host: `Test` connects only to the
+recorded endpoints, so the interface cannot be turned into an SSRF primitive.
+
+## Permissions
+
+The daemon runs as root; every caller is checked by reading its uid from the bus
+(`SO_PEERCRED` / `GetConnectionUnixUser`). Scope names are exactly `userControl.scopes`
+from `options/user-control-scopes.nix`.
+
+| Call | Root | userControl group with scope |
+|---|---|---|
+| `Status()`, `Outbounds()`, property reads | yes | any member (read-only, no secrets) |
+| `Test(tags)` | yes | any member (timings only; endpoint addresses never leave the host) |
+| `Pin(tag, group)` | yes | `routing` |
+| `SetMode(mode)` | yes | `routing` |
+| `SetTun(bool)`, `SetProxy(bool)`, `SetZapret(bool)` | yes | `services` |
+| receive `PropertiesChanged` | yes | any local user |
+
+- An empty `scopes` list means all scopes, as everywhere else in proxy-suite.
+- A caller in no `userControl` group gets `AccessDenied` for the setters and `Test`, and
+  read access only.
+- Membership changes need a re-login, because the kernel's group list is fixed per session.
+- If `userControl.enable = false`, only root may call anything that changes state.
+- The D-Bus policy must let all local users own nothing and call the interface; the daemon,
+  not the bus, is the authorization point. Do not use a bus policy per method: it cannot see
+  userControl's scopes. Polkit is optional; the group check reuses the model users already
+  configured.
+- Never put a secret in a payload: no proxy credential, no subscription URL, no share
+  link, no `outbound-share.json`. `StatusJson`'s `autoproxy` and `zapret.learned` are
+  counts, not host names; keep them that way. `Test` exposes timings, never the endpoint
+  addresses it dialled.
+
+## Schema versioning
+
+Two independent versions:
+
+1. **D-Bus surface** — the interface name and the method signatures. Adding a method or a
+   property is compatible and does not change the name. Changing a signature or removing
+   something means a new interface (`io.github.FUFSoB.ProxySuite2`) and object path, so an
+   old plugin keeps working against an old daemon.
+2. **JSON schema** — `schemaVersion` (uint32, property `SchemaVersion`, and the same key in
+   every payload). Current: `1`.
+
+Rules for schema 1:
+
+- Adding an object key is compatible: plugins ignore unknown keys.
+- Removing or renaming a key, changing its type, or changing the meaning of a value needs a
+  new `schemaVersion` (2, 3, ...). Do not reuse a number.
+- A plugin must check `SchemaVersion` at startup and refuse to guess when the daemon is
+  newer than it knows: show "update the plugin", not partial data.
+- The daemon may serve several schema versions during a transition by keeping the old keys,
+  but it must not silently reinterpret them.
+- `generatedAt` is UTC, RFC 3339, second precision. It changes every refresh; it is not
+  part of the change detection that gates `PropertiesChanged`.
+
+`Capabilities` advertises optional pieces so a plugin can hide what a host cannot do:
+
+```json
+["status", "outbounds", "test-ping", "pin", "mode", "tun", "proxy", "zapret"]
+```
+
+Absent entries mean the call returns `Error.Unavailable` or a per-tag error, not a crash.
+`test-ping` is present only when some `outbound-endpoints.json` is readable; without it
+`Test` still answers, with `degraded: true` and per-tag `endpoints-unavailable`.
+
+## TUN latency
+
+Decision: no private Clash API for TUN. The always-on loopback API option was considered
+and rejected by the user, so there is no `tun-clash` capability, no broker, and no
+`/proxies/{tag}/delay` call anywhere in this design. The fallback is TCP ping only.
+
+What that means on a host:
+
+- `Test` walks the inventory's exit tags and times a TCP connect to each server recorded
+  in `outbound-endpoints.json`.
+- Only the socks start script writes that file today; the TUN and per-app start scripts do
+  not. On a TUN-only host `Test` returns `degraded: true` with per-tag
+  `endpoints-unavailable`, and the plugin shows no latency rather than a wrong number.
+- If a later change makes the TUN script write endpoints too (outside this lane), `Test`
+  starts working there without an API change: the daemon already searches the TUN runtime
+  directory.
+- The measurement is reachability, not HTTP delay through the tunnel, and UDP-only
+  transports (QUIC, WireGuard, mKCP) report `error: "udp"` instead of a figure.
+- Do not parse `proxy-ctl` text and do not call the Clash API: both were rejected.
+
+## Stub and smoke test
+
+`scripts/proxy-dbus-stub.py` implements `Status`, `Outbounds`, the setters,
+`Pin(tag, group)` and `Test` by calling `proxy-ctl` and timing the endpoints file. It has
+no authorization: run it on the session bus, only for a smoke test.
+
+```sh
+python3 scripts/proxy-dbus-stub.py --print          # no D-Bus: the two payloads
+python3 scripts/proxy-dbus-stub.py --bus session    # owns the name on the session bus
+gdbus call --session --dest io.github.FUFSoB.ProxySuite \
+  --object-path /io/github/FUFSoB/ProxySuite \
+  --method io.github.FUFSoB.ProxySuite.Status
+```
+
+The production daemon should be a small service (Python with PyGObject, or the same D-Bus
+library `proxy_sni.py` already uses) that:
+
+1. owns `io.github.FUFSoB.ProxySuite` on the system bus;
+2. caches snapshots and refreshes on a timer / inotify;
+3. checks the caller's uid against `USER_CONTROL_GROUPS`-style group scopes;
+4. calls `proxy-ctl` or systemd directly, never a shell with interpolated user input.
+
+## Open questions
+
+1. **TUN Clash API** — rejected by the user: no private API, no broker, no
+   `/proxies/{tag}/delay`. The fallback is TCP ping from `outbound-endpoints.json` only; a
+   TUN-only host without that file reports `degraded: true`. Reopen only if the user
+   reverses that decision.
+2. **Group pins** — resolved: `Pin(tag, group)` is the two-argument signature. The old
+   slash form `"group/member"` is rejected, not parsed; an empty `group` pins a top-level
+   tag, an empty `tag` unpins a group, both empty unpin everything.
+3. **Per-app TUN** — needs its own scope/method? Noctalia probably wants the global state
+   first; per-app is per-invocation and may stay CLI-only.
+4. **Actions that are not switches** — `restart`, `subscription update`, `tor newnym`,
+   `killswitch off` are useful buttons. They are out of this draft's eight methods; add them
+   as `Restart(unit)`, `UpdateSubscriptions()`, etc. after the read path is proven.
+5. **Autostart and logout** — a root daemon on the system bus is always up; on a
+   home-manager host the session daemon starts with the graphical session. Does the plugin
+   need a `Ping()` to distinguish "daemon absent" from "proxy disabled"?
+6. **Secrets scope** — should `secrets` unlock anything here (e.g. subscription names with
+   traffic), or stay CLI/GUI-only? Current draft: nothing secret over D-Bus.
+7. **Unit names as API** — `Status.units` exposes `proxy-suite-*` names. They are already
+   user-visible in the GUI and CLI, but they become part of the plugin contract. Keep them,
+   or map to stable ids like `socks`, `tun`, `zapret`?
+8. **Latency in Status** — should `Status` carry the last test's timings, so the plugin
+   subscribes instead of polling `Test`? That needs a cache and a staleness field; deferred.
