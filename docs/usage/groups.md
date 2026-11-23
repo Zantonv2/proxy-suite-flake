@@ -40,6 +40,14 @@ sing-box WARP tunnel) tell it at the first sign of trouble, so their outbounds a
 within seconds. Connections still open on the dropped member are cut, so clients reconnect
 through the next one.
 
+A failback — going back to an earlier member only because it works again — is a preference,
+not a rescue, so it waits while the group still carries connections. The watcher asks the
+Clash API for the live connections whose chains include the group and leaves the group where
+it is, logging `deferring failback for <group>: N active connections`, and looks again on
+each pass. The switch happens as soon as the last download or stream through the group ends.
+If the API cannot be read the switch goes ahead anyway, logged once, rather than holding the
+group on a guess.
+
 Groups need the sing-box or hybrid backend. The TUN instances of sing-box have no Clash API,
 so there a failover group works as `urltest`.
 

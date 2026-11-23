@@ -455,6 +455,8 @@ class GroupWatchTest(EnvTest):
         os.environ["RUNTIME_DIR"] = self.dir
         self.working = {"warp-1": True, "warp-2": True, "de": True}
         self.nows = {"warp": "warp-1", "proxy": "warp"}
+        self.connections = []
+        self.connections_status = 200
         self.calls = []
         self.clock = [0.0]
         self.patch("_group_nows", lambda: dict(self.nows))
@@ -468,6 +470,10 @@ class GroupWatchTest(EnvTest):
 
     def clash(self, method, path, body=None, timeout=10):
         self.calls.append((method, path))
+        if method == "GET" and path == "/connections":
+            if self.connections_status != 200:
+                return self.connections_status, None
+            return 200, {"connections": list(self.connections)}
         if method == "GET" and path.startswith("/proxies/") and "/delay" in path:
             tag = urllib.parse.unquote(path.split("/")[2])
             return (200, {"delay": 50}) if self.working.get(tag, True) else (504, None)
@@ -480,6 +486,10 @@ class GroupWatchTest(EnvTest):
         self.clock[0] += seconds
         return self.watch.step(self.inventory, hinted)
 
+    @staticmethod
+    def connection(*chains, closed=False):
+        return {"id": "-".join(chains), "chains": list(chains), "closed": closed}
+
     def test_moves_after_two_misses_and_comes_back_after_three_passes(self):
         self.assertEqual(self.step(0), [])
         self.working["warp-1"] = False
@@ -489,6 +499,102 @@ class GroupWatchTest(EnvTest):
         self.assertEqual(self.step(), [])
         self.assertEqual(self.step(), [])
         self.assertEqual(self.step(), [("warp", "warp-1")])
+
+    def test_failback_waits_while_the_group_carries_connections(self):
+        self.step(0)
+        self.working["warp-1"] = False
+        self.step()
+        self.assertEqual(self.step(), [("warp", "warp-2")])  # a death switch, as before
+        self.connections = [self.connection("warp-2", "warp", "proxy")]
+        self.working["warp-1"] = True
+        self.step()
+        self.step()
+        err = run(self.step)[2]
+        self.assertIn("warp-1: up again", err)
+        self.assertIn("deferring failback for warp: 1 active connections", err)
+        self.assertEqual(self.nows["warp"], "warp-2")
+        # Looked at again before the interval is up, without repeating the line...
+        err = run(self.step, 1)[2]
+        self.assertNotIn("deferring", err)
+        self.assertEqual(self.nows["warp"], "warp-2")
+        # ...and it moves as soon as the last connection is gone.
+        self.connections = []
+        self.assertEqual(self.step(1), [("warp", "warp-1")])
+
+    def test_failback_goes_ahead_when_the_group_is_idle(self):
+        self.step(0)
+        self.working["warp-1"] = False
+        self.step()
+        self.step()
+        self.working["warp-1"] = True
+        self.step()
+        self.step()
+        self.assertEqual(self.step(), [("warp", "warp-1")])
+
+    def test_a_death_switch_ignores_connections(self):
+        self.step(0)
+        self.connections = [self.connection("warp-1", "warp")]
+        self.working["warp-1"] = False
+        self.step()
+        self.assertEqual(self.step(), [("warp", "warp-2")])
+        self.assertFalse(any(path == "/connections" for _, path in self.calls))
+
+    def test_a_hint_switch_goes_ahead_while_busy(self):
+        self.step(0)
+        self.working["warp-1"] = False
+        self.step()
+        self.step()
+        self.connections = [self.connection("warp-2", "warp")]
+        self.working["warp-1"] = True
+        self.step()
+        self.step()  # two passes: still down, no failback to defer
+        # A hint tests it a third time: up again, and back at once despite the connection.
+        self.assertEqual(self.step(1, hinted=["warp-1"]), [("warp", "warp-1")])
+        self.assertEqual(self.nows["warp"], "warp-1")
+
+    def test_pinned_groups_are_left_alone(self):
+        self.inventory["groups"]["warp"]["pinned"] = "warp-1"
+        self.connections = [self.connection("warp-1", "warp")]
+        self.step(0)
+        self.working["warp-1"] = False
+        self.step()
+        self.step()
+        self.assertEqual(self.nows["warp"], "warp-1")
+        self.assertFalse(any(path == "/connections" for _, path in self.calls))
+
+    def test_only_live_connections_on_the_group_count(self):
+        self.connections = [
+            self.connection("warp-2", "warp", "proxy"),
+            self.connection("warp-2", "warp"),
+            self.connection("de", "proxy"),
+            self.connection("warp-1", "warp", closed=True),
+        ]
+        self.assertEqual(self.watch.busy_connections("warp"), 2)
+        self.assertEqual(self.watch.busy_connections("proxy"), 2)
+        self.assertEqual(self.watch.busy_connections("nobody"), 0)
+
+    def test_an_unreachable_api_does_not_hold_the_failback(self):
+        self.step(0)
+        self.working["warp-1"] = False
+        self.step()
+        self.step()
+        self.working["warp-1"] = True
+        self.step()
+        self.step()
+        self.connections_status = 0
+        err = run(self.step)[2]
+        self.assertIn("cannot read connections", err)
+        self.assertEqual(self.nows["warp"], "warp-1")  # fail open: the switch went ahead
+        # Once per outage, not once per pass.
+        self.assertEqual(run(self.watch.busy_connections, "warp")[2], "")
+        # The API answering again re-arms the line for the next outage.
+        self.connections_status = 200
+        self.watch.busy_connections("warp")
+        self.connections_status = 0
+        self.assertIn("cannot read connections", run(self.watch.busy_connections, "warp")[2])
+
+    def test_failback_deferral_is_on_by_default(self):
+        self.assertTrue(ctl.FAILBACK_DEFERS_WHILE_BUSY)
 
     def test_logs_misses_and_outages(self):
         def lines(fn, *args):
