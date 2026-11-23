@@ -148,6 +148,7 @@
             wireproxy-awg
             z2k-detect
             zapret2
+            proxy-suite-dbus
             sing-geoip-extended
             ;
           xray = import ./pkgs/xray.nix { inherit pkgs; };

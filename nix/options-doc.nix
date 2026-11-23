@@ -124,6 +124,10 @@ import ./options-doc/render-options-markdown.nix {
       summary = "Heavy helpers `proxy-ctl` can do without: lnav and curl-impersonate.";
     }
     {
+      name = "dbus";
+      summary = "A typed D-Bus API for desktop front ends such as Noctalia.";
+    }
+    {
       name = "debug";
       summary = "Troubleshooting: backend log levels, a connection recorder, DNS and zapret2 logs.";
     }

@@ -114,6 +114,17 @@ pkgs.lib.mapAttrs mkPythonCheck {
     file = "${scripts}/test-per-app-dns.py";
     env = withPath scripts;
   };
+  # The D-Bus daemon: model, Pin and degraded Test unit tests, plus a live daemon on
+  # dbus-run-session's private session bus (Status/Outbounds/Test/Pin/SetTun).
+  proxy-suite-dbus = {
+    drv = "proxy-suite-dbus";
+    file = "${scripts}/test-proxy-suite-dbus.py";
+    python = pkgs.python3.withPackages (ps: [ ps.dbus-next ]);
+    extraInputs = [ pkgs.dbus ];
+    env = withPath ../../pkgs/proxy-suite-dbus // {
+      DBUS_SESSION_CONFIG = "${pkgs.dbus}/share/dbus-1/session.conf";
+    };
+  };
   # The NFQWS_OPT rewrites the zapret v1 package build applies.
   patch-zapret-config = {
     file = "${scripts}/test-patch-zapret-config.py";

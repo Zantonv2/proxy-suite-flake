@@ -3,6 +3,7 @@ let
   amneziaWg = import ./amneziawg.nix { inherit pkgs; };
   mkTgWsProxy = _args: import ./tg-ws-proxy.nix { inherit pkgs; };
   zapret2 = import ./zapret2.nix { inherit pkgs; };
+  proxy-suite-dbus = import ./proxy-suite-dbus.nix { inherit pkgs; };
   whitelist-bypass = import ./whitelist-bypass.nix { inherit pkgs; };
   z2k-detect = import ./z2k-detect.nix { inherit pkgs; };
   sing-geoip-extended = import ./sing-geoip-extended.nix { inherit pkgs; };
@@ -25,6 +26,7 @@ in
     mkProxyCtl
     mkProxySuiteSupervisor
     zapret2
+    proxy-suite-dbus
     whitelist-bypass
     z2k-detect
     sing-geoip-extended

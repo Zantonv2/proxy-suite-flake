@@ -58,6 +58,8 @@ in
     paths = units;
     tmpfiles = internalOption (types.listOf types.str) [ ];
     packages = internalOption (types.listOf types.package) [ ];
+    # The configured proxy-ctl, for services that call it rather than reimplement it.
+    proxyCtl = internalOption (types.nullOr types.package) null;
     # Ahead of the host's own packages (zapret's binaries shadow same-named ones).
     earlyPackages = internalOption (types.listOf types.package) [ ];
     systemUsers = internalOption (types.listOf types.str) [ ];

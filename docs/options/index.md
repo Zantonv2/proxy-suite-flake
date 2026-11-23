@@ -25,6 +25,7 @@ Update the module option docs there instead of editing these files by hand.
 | [gui](./gui.md) | The desktop app with a tray icon. |
 | [tui](./tui.md) | The `proxy-tui` terminal UI. |
 | [tools](./tools.md) | Heavy helpers `proxy-ctl` can do without: lnav and curl-impersonate. |
+| [dbus](./dbus.md) | A typed D-Bus API for desktop front ends such as Noctalia. |
 | [debug](./debug.md) | Troubleshooting: backend log levels, a connection recorder, DNS and zapret2 logs. |
 
 <a id="services-proxy-suite-enable"></a>
@@ -55,6 +56,18 @@ services.proxy-suite = {
     toolsPackage = ‹proxy-suite's patched amneziawg-tools (pkgs/amneziawg.nix)›;
     userspacePackage = ‹proxy-suite's patched amneziawg-go (pkgs/amneziawg.nix)›;
     wireproxyPackage = ‹proxy-suite's wireproxy-awg (pkgs/wireproxy-awg.nix)›;
+  };
+  dbus = {
+    bus = "system";
+    busName = "io.github.FUFSoB.ProxySuite";
+    enable = false;
+    includeTunInventory = true;
+    objectPath = "/io/github/FUFSoB/ProxySuite";
+    package = pkgs.callPackage ../../pkgs/proxy-suite-dbus.nix { };
+    refreshInterval = 5;
+    schemaVersion = 1;
+    serviceName = "proxy-suite-dbus";
+    testTimeoutMs = 3000;
   };
   debug = {
     connectionLog = {
