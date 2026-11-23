@@ -1,0 +1,2 @@
+# The presets are Windows batch files: keep CRLF on checkout, LF in the repository.
+*.bat text eol=crlf
