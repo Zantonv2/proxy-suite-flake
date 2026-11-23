@@ -136,6 +136,12 @@ let
       );
       common = {
         inherit (cfg) strategy failback interval;
+        # The groups option applies generated groups as-is (plain merge in
+        # its `apply`), so submodule defaults do NOT fill this in: every key
+        # the assertions touch must be present. An empty outbounds list keeps
+        # the "groups need members" check meaningful (home has subscriptions,
+        # whitelist has match).
+        outbounds = [ ];
       };
       homeGroup = common // {
         subscriptions = subTags;
