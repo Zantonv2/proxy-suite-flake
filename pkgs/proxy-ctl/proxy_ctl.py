@@ -2578,6 +2578,8 @@ GROUP_MISSES_DOWN = 2
 # A member that was down is up again after this many passes in a row.
 GROUP_PASSES_UP = 3
 GROUP_TEST_TIMEOUT_MS = 5000
+# A failback is a preference, not a rescue: while the group still carries connections, wait.
+FAILBACK_DEFERS_WHILE_BUSY = True
 # A watchdog refreshes its no-ipv4/ mark every probe (15 s); one it stopped refreshing is void.
 GROUP_NO_IPV4_FRESH = 60
 
@@ -2641,6 +2643,8 @@ class GroupWatch:
         self.due = {}  # group -> clock time of its next test
         self.seen_hints = {}  # tag -> hint file mtime already acted on
         self.without_ipv4 = set()  # tags whose no-ipv4 mark was in force at their last test
+        self.deferred = {}  # group -> connections that hold its failback back
+        self.connections_unreachable = False  # logged already since the API last answered
 
     @staticmethod
     def watched(inventory):
@@ -2723,16 +2727,44 @@ class GroupWatch:
         return self.health.get(tag, {}).get("up", True)
 
     def pick(self, info, now, disabled):
-        """The member the group should use, or None to leave it where it is."""
+        """(the member the group should use, or None, and whether that move is a failback).
+
+        A failback moves off a member that still works, back to an earlier one: a preference,
+        which may wait for that member's connections to end. A move off a member that is down
+        or gone is a death switch, and leaves no connection to wait for."""
         if info.get("pinned"):
-            return None
+            return None, False
         members = [m for m in info.get("members") or [] if m != "block" and m not in disabled]
         working = [m for m in members if self.up(m)]
         if not working:
-            return None  # nothing works: moving would only flap
+            return None, False  # nothing works: moving would only flap
         if not info.get("failback", True) and now in working:
-            return None
-        return working[0] if working[0] != now else None
+            return None, False
+        if working[0] == now:
+            return None, False
+        return working[0], now in working
+
+    def busy_connections(self, group):
+        """How many live connections carry the group, or 0 when the API cannot say.
+
+        A failback waits on this, so an API that cannot be asked must not hold the group
+        forever: the switch goes ahead, logged once per outage."""
+        if not FAILBACK_DEFERS_WHILE_BUSY:
+            return 0
+        status, body = self.clash("GET", "/connections", timeout=5)
+        if status == 200 and isinstance(body, dict) and isinstance(body.get("connections"), list):
+            self.connections_unreachable = False
+            return sum(
+                1
+                for c in body["connections"]
+                if isinstance(c, dict)
+                and not c.get("closed")
+                and any(_s(chain) == group for chain in c.get("chains") or [])
+            )
+        if not self.connections_unreachable:
+            self.connections_unreachable = True
+            print(f"{group}: cannot read connections, so its failback will not wait for them", file=sys.stderr)
+        return 0
 
     def hints(self):
         """Tags whose hint file appeared or changed since the last look. A watchdog's first
@@ -2786,20 +2818,34 @@ class GroupWatch:
                 continue
             if info.get("strategy") != "failover":
                 continue
-            if not touched and self.due.get(name, 0) > now_clock:
+            # A deferred failback is looked at again every pass, without testing the members
+            # over again: it moves once the connections it waited for are gone.
+            waiting = name in self.deferred
+            if not touched and not waiting and self.due.get(name, 0) > now_clock:
                 continue
-            self.due[name] = now_clock + _duration(info.get("interval"))
-            for tag in members:
-                if tag in disabled:
-                    continue
-                if tag not in results:
-                    results[tag] = self.test(tag, url)
-                    self.record(tag, results[tag])
+            if touched or not waiting:
+                self.due[name] = now_clock + _duration(info.get("interval"))
+                for tag in members:
+                    if tag in disabled:
+                        continue
+                    if tag not in results:
+                        results[tag] = self.test(tag, url)
+                        self.record(tag, results[tag])
             if nows is None:
                 nows = _group_nows()
-            target = self.pick(info, nows.get(name, ""), disabled)
+            target, failback = self.pick(info, nows.get(name, ""), disabled)
             if target is None:
+                self.deferred.pop(name, None)
                 continue
+            # A hint is news of trouble, so what it moves is not a preference: it goes now.
+            if failback and not touched:
+                busy = self.busy_connections(name)
+                if busy:
+                    if self.deferred.get(name) != busy:
+                        print(f"deferring failback for {name}: {busy} active connections", file=sys.stderr)
+                    self.deferred[name] = busy
+                    continue
+            self.deferred.pop(name, None)
             status, _ = self.clash("PUT", f"/proxies/{urllib.parse.quote(name, safe='')}", {"name": target})
             if 200 <= status < 300:
                 print(f"{name}: {nows.get(name) or '-'} -> {target}", file=sys.stderr)
