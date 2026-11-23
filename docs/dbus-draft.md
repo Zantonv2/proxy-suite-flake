@@ -1,14 +1,24 @@
-# D-Bus API for Noctalia: draft
+# D-Bus API for Noctalia
 
-Status: draft, lane C. Files: `docs/dbus-draft.md`,
-`modules/proxy-suite/dbus-interface.nix`, `scripts/proxy-dbus-stub.py`.
+Status: implementation. Files: `docs/dbus-draft.md`,
+`modules/proxy-suite/dbus-interface.nix`, `pkgs/proxy-suite-dbus/`,
+`pkgs/proxy-suite-dbus.nix`, `scripts/test-proxy-suite-dbus.py`.
 
-Nothing here is imported yet. `options/default.nix` is owned by another lane; the module
-becomes live when that file imports `./dbus-interface.nix` (or a local module does).
+The module is imported by `modules/proxy-suite/options/default.nix` and is off by
+default. Enable it on a NixOS host with:
 
-The decision behind this draft: a Noctalia plugin should not scrape `proxy-ctl` text. A
-D-Bus service gives it one typed, versioned, event-driven interface, and keeps the
-root-only pieces (systemctl, TUN inventory, outbound endpoints) behind one small daemon.
+```nix
+services.proxy-suite.dbus.enable = true;
+```
+
+The daemon is a Python 3 service using dbus-next (pure Python): PyGObject, pydbus and
+GLib are deliberately not in its closure. It runs as root on the system bus, where it
+can read the runtime inventories and drive systemctl; `bus = "session"` is the
+rootless option. `package` defaults to the daemon built from `pkgs/proxy-suite-dbus`.
+
+A Noctalia plugin should not scrape `proxy-ctl` text. A D-Bus service gives it one
+typed, versioned, event-driven interface, and keeps the root-only pieces (systemctl,
+TUN inventory, outbound endpoints) behind one small daemon.
 
 ```
 Noctalia / QML  --D-Bus-->  io.github.FUFSoB.ProxySuite  --+--> proxy-ctl (status, actions)
@@ -20,10 +30,10 @@ Noctalia / QML  --D-Bus-->  io.github.FUFSoB.ProxySuite  --+--> proxy-ctl (statu
 
 | Item | Value |
 |---|---|
-| Bus | `system` by default. `session` for rootless hosts and for the stub. |
-| Bus name | `io.github.FUFSoB.ProxySuite` |
+| Bus | `system` by default. `session` for rootless hosts. |
+| Bus name | `io.github.FUFSoB.ProxySuite` (option `dbus.busName`; a suffix is only for a dev instance) |
 | Object path | `/io/github/FUFSoB/ProxySuite` |
-| Interface | `io.github.FUFSoB.ProxySuite` |
+| Interface | `io.github.FUFSoB.ProxySuite` (fixed, also when the bus name has a suffix) |
 | Schema | `SchemaVersion = 1` (property and every JSON payload) |
 
 The daemon runs as root on the system bus. Root is needed to run `systemctl` and to read
@@ -31,8 +41,8 @@ the root-only runtime files: `outbounds.json` and `outbound-endpoints.json` unde
 `/run/proxy-suite-*`. It never reads proxy credentials for the bus and never sends a secret
 over D-Bus; see [Permissions](#permissions).
 
-A session-bus instance (home-manager, nix-on-droid, or the stub) is the same interface with
-the same methods. There the caller is already the only user, so scope checks collapse to
+A session-bus instance (home-manager, nix-on-droid) is the same interface with the
+same methods. There the caller is already the only user, so scope checks collapse to
 "allowed"; rootless hosts have no privileged toggles to offer.
 
 ### Introspection
@@ -267,8 +277,9 @@ or stops, and is invalidated (`as`) rather than re-sent. There is one signal, no
 event per action: the payloads are snapshots, so a missed batch is repaired by the next one.
 
 Sources of change: unit states (`systemctl show`), `/run/proxy-suite/route-mode`,
-`/run/proxy-suite-*/outbounds.json` (inotify), and a `refreshInterval` poll as the safety
-net. Polling alone is enough for a first version; inotify only shortens latency.
+and the `/run/proxy-suite-*/outbounds.json` inventories, all read by the
+`refreshInterval` poll. Schema 1 does not use inotify; the poll is the contract, and a
+method call refreshes a stale cache before answering.
 
 The daemon does not emit at a higher rate than `refreshInterval` (default 5 s), and never
 emits an identical payload.
@@ -285,7 +296,7 @@ emits an identical payload.
 | `SetTun` | start/stop `proxy-suite-tun.service` (+ kill-switch stop) | Scope `services`. |
 | `SetProxy` | start/stop `proxy-suite-socks.service`, and TProxy/TUN on `off` | Scope `services`. |
 | `SetZapret` | start/stop `proxy-suite-zapret.service` | Scope `services`; the `zapret` scope is for learned sites and cutoff, not the service. |
-| `PropertiesChanged` | poll + inotify of the files above | Never from the journal. |
+| `PropertiesChanged` | `refreshInterval` poll of the files above | Never from the journal. |
 
 ### Inventories
 
@@ -420,49 +431,63 @@ What that means on a host:
   transports (QUIC, WireGuard, mKCP) report `error: "udp"` instead of a figure.
 - Do not parse `proxy-ctl` text and do not call the Clash API: both were rejected.
 
-## Stub and smoke test
+## Daemon, tests and a busctl example
 
-`scripts/proxy-dbus-stub.py` implements `Status`, `Outbounds`, the setters,
-`Pin(tag, group)` and `Test` by calling `proxy-ctl` and timing the endpoints file. It has
-no authorization: run it on the session bus, only for a smoke test.
+`pkgs/proxy-suite-dbus.nix` builds the production daemon. It is the same implementation
+on the system and session buses:
 
-```sh
-python3 scripts/proxy-dbus-stub.py --print          # no D-Bus: the two payloads
-python3 scripts/proxy-dbus-stub.py --bus session    # owns the name on the session bus
-gdbus call --session --dest io.github.FUFSoB.ProxySuite \
-  --object-path /io/github/FUFSoB/ProxySuite \
-  --method io.github.FUFSoB.ProxySuite.Status
-```
-
-The production daemon should be a small service (Python with PyGObject, or the same D-Bus
-library `proxy_sni.py` already uses) that:
-
-1. owns `io.github.FUFSoB.ProxySuite` on the system bus;
-2. caches snapshots and refreshes on a timer / inotify;
-3. checks the caller's uid against `USER_CONTROL_GROUPS`-style group scopes;
+1. owns `io.github.FUFSoB.ProxySuite` (system bus by default);
+2. caches snapshots and refreshes every `refreshInterval` seconds;
+3. checks the caller's uid against the configured userControl group scopes;
 4. calls `proxy-ctl` or systemd directly, never a shell with interpolated user input.
 
-## Open questions
+The old `scripts/proxy-dbus-stub.py` is kept only as a payload printer for development
+(`--print`); it is not installed by the module and it has no authorization.
 
-1. **TUN Clash API** — rejected by the user: no private API, no broker, no
-   `/proxies/{tag}/delay`. The fallback is TCP ping from `outbound-endpoints.json` only; a
-   TUN-only host without that file reports `degraded: true`. Reopen only if the user
-   reverses that decision.
-2. **Group pins** — resolved: `Pin(tag, group)` is the two-argument signature. The old
-   slash form `"group/member"` is rejected, not parsed; an empty `group` pins a top-level
-   tag, an empty `tag` unpins a group, both empty unpin everything.
-3. **Per-app TUN** — needs its own scope/method? Noctalia probably wants the global state
-   first; per-app is per-invocation and may stay CLI-only.
-4. **Actions that are not switches** — `restart`, `subscription update`, `tor newnym`,
-   `killswitch off` are useful buttons. They are out of this draft's eight methods; add them
-   as `Restart(unit)`, `UpdateSubscriptions()`, etc. after the read path is proven.
-5. **Autostart and logout** — a root daemon on the system bus is always up; on a
-   home-manager host the session daemon starts with the graphical session. Does the plugin
-   need a `Ping()` to distinguish "daemon absent" from "proxy disabled"?
-6. **Secrets scope** — should `secrets` unlock anything here (e.g. subscription names with
-   traffic), or stay CLI/GUI-only? Current draft: nothing secret over D-Bus.
-7. **Unit names as API** — `Status.units` exposes `proxy-suite-*` names. They are already
-   user-visible in the GUI and CLI, but they become part of the plugin contract. Keep them,
-   or map to stable ids like `socks`, `tun`, `zapret`?
-8. **Latency in Status** — should `Status` carry the last test's timings, so the plugin
-   subscribes instead of polling `Test`? That needs a cache and a staleness field; deferred.
+```sh
+# enable (NixOS), then:
+systemctl status proxy-suite-dbus.service
+
+busctl --system call io.github.FUFSoB.ProxySuite \
+  /io/github/FUFSoB/ProxySuite io.github.FUFSoB.ProxySuite Status
+busctl --system call io.github.FUFSoB.ProxySuite \
+  /io/github/FUFSoB/ProxySuite io.github.FUFSoB.ProxySuite Outbounds
+busctl --system call io.github.FUFSoB.ProxySuite \
+  /io/github/FUFSoB/ProxySuite io.github.FUFSoB.ProxySuite Test as 1 home-1
+busctl --system call io.github.FUFSoB.ProxySuite \
+  /io/github/FUFSoB/ProxySuite io.github.FUFSoB.ProxySuite Pin ss home-1 home
+busctl --system get-property io.github.FUFSoB.ProxySuite \
+  /io/github/FUFSoB/ProxySuite io.github.FUFSoB.ProxySuite SchemaVersion
+```
+
+The tests are a Nix check:
+
+```sh
+nix build .#checks.x86_64-linux.proxy-suite-dbus
+```
+
+They cover the model, the `Pin(tag, group)` mapping and the degraded `Test` path, and
+start the real daemon on a private `dbus-run-session` bus where `Status`, `Outbounds`,
+`Test`, `Pin` and `SetTun` are called over D-Bus with a fake proxy-ctl/systemctl.
+
+## Resolved decisions and deferred items
+
+1. **TUN Clash API — rejected, final.** No private API, no broker, no
+   `/proxies/{tag}/delay`, no Clash client anywhere in the daemon. `Test` is TCP ping
+   from `outbound-endpoints.json` only; a TUN-only host without that file reports
+   `degraded: true` with per-tag `endpoints-unavailable`.
+2. **Group pins — resolved, final.** `Pin(tag, group)` is the two-argument signature. The
+   old slash form `"group/member"` is rejected, not parsed; an empty `group` pins a
+   top-level tag, an empty `tag` unpins a group, both empty unpin everything.
+3. **Per-app TUN** — deferred: per-app is per-invocation and stays CLI-only in schema 1.
+4. **Actions that are not switches** — deferred: `restart`, `subscription update`,
+   `tor newnym`, `killswitch off` are not in the eight schema-1 methods.
+5. **Autostart and logout** — resolved operationally: a root daemon on the system bus is
+   always up; on a home-manager host the session unit starts with the user manager. A
+   plugin distinguishes "daemon absent" by the bus name's absence, not by a method.
+6. **Secrets scope** — final for schema 1: nothing secret over D-Bus. `secrets` stays
+   CLI/GUI-only.
+7. **Unit names as API** — kept: `Status.units` exposes `proxy-suite-*` names, as the GUI
+   and CLI already do.
+8. **Latency in Status** — deferred: schema 1 has no latency cache; the plugin calls
+   `Test` and may cache the result itself.

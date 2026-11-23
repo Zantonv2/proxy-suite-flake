@@ -29,6 +29,7 @@
     ./kill-switch.nix
     ./host.nix
     ./debug.nix
+    ../dbus-interface.nix
   ];
 
   options.services.proxy-suite.enable = lib.mkEnableOption "proxy-suite";

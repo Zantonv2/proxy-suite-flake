@@ -379,6 +379,9 @@ lib.mkMerge [
         constants.ownTrafficUsers
         ++ lib.optional (constants.privileged && proxyEnabled) context.ctx.subscriptionFetchUser;
 
+      # Services that call proxy-ctl need the configured one, with its env.
+      proxyCtl = control.proxyCtl;
+
       packages = [
         control.proxyCtl
       ]
