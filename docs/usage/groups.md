@@ -51,6 +51,21 @@ group on a guess.
 Groups need the sing-box or hybrid backend. The TUN instances of sing-box have no Clash API,
 so there a failover group works as `urltest`.
 
+## Selection is sticky
+
+A group picks at start — the first usable member in order for `failover`, the fastest for
+`urltest` — and moves only to stay connected, not to improve the pick. A faster member does not
+replace a working one: a switch re-homes every new connection to another exit IP and cuts
+chained hops, which breaks logins, calls and downloads that span it. A pin still picks by hand.
+
+The TUN and per-app instances have no Clash API and run a `failover` group as sing-box's own
+`urltest`, so they need a guard: `proxy.failoverTolerance` (50 s) sits far above any real delay
+difference, so the probe cannot prefer another working member and the group moves only when the
+one in use fails its check. `urltest` groups keep `proxy.urlTest.tolerance`. sing-box's
+`urltest` leaves `interrupt_exist_connections` off, so a switch keeps established inbound
+connections but cuts chained hops; watched instances switch through the Clash API and ignore
+the guard.
+
 ## Members from subscriptions and patterns
 
 ```nix

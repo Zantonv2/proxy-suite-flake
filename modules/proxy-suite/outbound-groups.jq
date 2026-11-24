@@ -4,8 +4,10 @@
 # outbound or group it chains through}}.
 # Args: $groups {name: {outbounds, subscriptions, match, strategy, failback, interval}},
 # $priority {tag: n}, $disabled [tags], $pins {group: member}, $url, $interval, $tolerance,
-# $watched: whether proxy-suite-outbound-groups drives this instance's failover groups through
-# its Clash API. Without it (the TUN instances) a failover group is sing-box's own urltest.
+# $failoverTolerance (proxy.failoverTolerance, the "do not churn" guard a failover group gets
+# when nothing watches it), $watched: whether proxy-suite-outbound-groups drives this instance's
+# failover groups through its Clash API. Without it (the TUN instances) a failover group is
+# sing-box's own urltest, and only that guard keeps it from switching to a faster member.
 #
 # Output: {groups: {name: {strategy, failback, interval, members, listed, pinned}}, outbounds: [the
 # sing-box group outbounds], top: [what the top level picks among, in order], loops: [groups
@@ -104,7 +106,12 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
                      pinned: $pinned, runtime: ($cfg.runtime // false)}
     | .outbounds += [
         if ($cfg.strategy == "urltest" or ($cfg.strategy == "failover" and ($watched | not))) and $pinned == "" then
-          {type: "urltest", tag: $g, outbounds: $usable, url: $url, interval: $every, tolerance: $tolerance}
+          # An unwatched failover is sing-box's urltest too, but a failover must not move for
+          # quality: the guard tolerance (proxy.failoverTolerance) dwarfs any real delay
+          # difference, so only a member whose check fails - its history goes - is replaced.
+          # A urltest group keeps proxy.urlTest.tolerance: picking the fastest is its job.
+          {type: "urltest", tag: $g, outbounds: $usable, url: $url, interval: $every,
+           tolerance: (if $cfg.strategy == "failover" then $failoverTolerance else $tolerance end)}
         else
           # A pin holds any strategy, as the top-level pin does: a selector the Clash API switches.
           {type: "selector", tag: $g, outbounds: $picks,
