@@ -388,4 +388,5 @@ in
   zapret-hostlist-rules = zapretChecks.rules;
   zapret2-config = zapret2Checks.runtime;
   proxy-suite-gui-build = _minimalProxyCtl.proxyCtl.gui;
+  route-mode-roundtrip = routeModeChecks.runtime;
 }

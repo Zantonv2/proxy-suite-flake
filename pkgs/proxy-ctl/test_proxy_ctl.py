@@ -3606,9 +3606,11 @@ class StatusSnapshotTest(EnvTest):
     def test_outputs(self):
         units = {"proxy-suite-socks": "active", "proxy-suite-awg-work": "active", "proxy-suite-tun": "inactive"}
         self.patch("_unit_states", lambda names: {u: s for u, s in units.items() if u in names})
-        self.patch("_status_outbound", lambda: "b (pinned)")
+        self.patch("_status_outbound", lambda *args: "b (pinned)")
         self.patch("_status_autoproxy", lambda: "")
         self.patch("_status_zapret", lambda: "")
+        self.patch("_outbound_inventory", lambda: {"pinned": "b", "groups": {}, "top": ["b"]})
+        self.patch("_outbound_current", lambda: "b")
         tray = dict(line.split("=", 1) for line in ok(ctl.cmd_status, "--tray").splitlines())
         self.assertEqual(
             (tray["socks_active"], tray["tun_available"], tray["tproxy_available"], tray["awg_active"], tray["awg_profiles"]),
@@ -3618,6 +3620,31 @@ class StatusSnapshotTest(EnvTest):
         self.assertEqual(data["overall"]["base"], "tunnel")
         self.assertEqual(data["outbound"], "b (pinned)")
         self.assertEqual(data["route_mode"], {"available": True, "current": "default", "default": "blacklist"})
+
+    def test_status_json_exposes_raw_outbound_fields_and_an_integer_learned(self):
+        units = {"proxy-suite-socks": "active"}
+        self.patch("_unit_states", lambda names: {u: s for u, s in units.items() if u in names})
+        self.patch(
+            "_outbound_inventory",
+            lambda: {
+                "pinned": "home-1",
+                "groups": {"home": {"members": ["home-1"]}},
+                "top": ["home"],
+            },
+        )
+        self.patch("_outbound_current", lambda: "home-1")
+        self.patch("_status_outbound", lambda *args: "home-1 (pinned)")
+        self.patch("_status_autoproxy", lambda: "")
+        self.patch("_status_zapret", lambda: "12")
+        data = json.loads(ok(ctl.cmd_status, "--json"))
+        # The display sentence stays; the raw fields are what a front end resolves.
+        self.assertEqual(data["outbound"], "home-1 (pinned)")
+        self.assertEqual(data["pinnedTag"], "home-1")
+        self.assertEqual(data["currentTag"], "home-1")
+        self.assertEqual(data["currentGroup"], "home")
+        self.assertIsInstance(data["zapret"]["learned"], int)
+        self.assertEqual(data["zapret"]["learned"], 12)
+        self.assertEqual(data["zapret"]["learnedText"], "12 learned")
 
     def test_unit_states_by_id(self):
         blocks = "Id=proxy-suite-tun.service\nLoadState=loaded\nActiveState=failed\n\nId=proxy-suite-socks.service\nLoadState=loaded\nActiveState=active\n"

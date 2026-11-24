@@ -56,6 +56,11 @@ let
     exit "$FAILED"
   '';
 
+  # Sole writer of routeModeStateFile: only the proxy-suite-route-mode@ unit runs this,
+  # and only units.nix:967 declares the proxy-suite runtime directory (Preserve=yes).
+  # Do not add another writer: the start scripts and proxy-ctl read this file as the
+  # whole override, and "default" is recorded explicitly so the last SetMode survives.
+  # ROUTE_MODE_STATE_FILE lets a test point it at a temp file; the unit leaves it unset.
   setRouteModeScript = pkgs.writeShellScript "proxy-suite-core" ''
     set -euo pipefail
     mode="''${1:-}"
@@ -69,12 +74,10 @@ let
         ;;
     esac
 
-    mkdir -p "$(dirname "${routeModeStateFile}")"
-    if [ "$mode" = "default" ]; then
-      rm -f "${routeModeStateFile}"
-    else
-      printf '%s\n' "$mode" > "${routeModeStateFile}"
-    fi
+    state_file="''${ROUTE_MODE_STATE_FILE:-${routeModeStateFile}}"
+    mkdir -p "$(dirname "$state_file")"
+    # "default" is a real value, not an absent file: the last SetMode stays readable.
+    printf '%s\n' "$mode" > "$state_file"
 
     ${restartActiveConfigConsumersBlock}
   '';
