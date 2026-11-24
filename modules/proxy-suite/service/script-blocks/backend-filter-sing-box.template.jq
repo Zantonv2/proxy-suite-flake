@@ -2,6 +2,11 @@ def sing_box_preserved_rules:
   [.route.rules[]
    | select(((.action? // "") == "hijack-dns")
      and (((.inbound? // []) | index("xray-dns-in")) != null))];
+# The bridge's own lookups: the XRay sidecar resolves its outbounds' servers through it. No
+# route mode may drop it, and it leads whatever the mode replaces.
+def sing_box_preserved_dns:
+  [.dns.rules[] | select(((.inbound? // []) | index("xray-dns-in")) != null)];
+def sing_box_bridge_dns: ((.inbound? // []) | index("xray-dns-in")) != null;
 # perAppRouting.via's pin rules, which no route mode replaces.
 def is_pin: ((.outbound? // "") | type) == "string" and ((.outbound? // "") | startswith("proxy-suite-pin-"));
 # Slurped (lists of one), not arguments: they grow with the outbounds and rules.
@@ -17,9 +22,15 @@ $route_rules[0] as $route_rules | $probe_inbounds[0] as $probe_inbounds
       .route.rules = (sing_box_preserved_rules + $route_rules)
       | .route.final = $route_final
       | .dns.final = $dns_final
+      # The bridge rule leads again whatever the mode keeps, and once: drop it from every
+      # slice, since no index says where it sits.
+      | (.dns.rules // []) as $r
+      | sing_box_preserved_dns as $preserved_dns
+      | [$r[] | select(sing_box_bridge_dns | not)] as $rest_dns
       | if $clear_dns_rules then
-          .dns.rules = .dns.rules[:@userDnsRuleCount@]
-            + [.dns.rules[@userDnsRuleCount@:][]
+          .dns.rules = $preserved_dns
+            + $rest_dns[:@userDnsRuleCount@]
+            + [$rest_dns[@userDnsRuleCount@:][]
                | select(.server? == "fakeip" or .domain_suffix? == ["onion"] or .domain? == ["use-application-dns.net"])]
         else
           # The DNS mirror composed with the route (routing-compose.jq), runtime rules' lookups
@@ -27,13 +38,16 @@ $route_rules[0] as $route_rules | $probe_inbounds[0] as $probe_inbounds
           # user's rules and the .onion ones.
           (($ARGS.named.route_dns // [null])[0]) as $route_dns
           | if $route_dns == null then . else
-              (.dns.rules // []) as $r
               # The .onion rules and the DNS over HTTPS canary (proxy.dns.browserDoh) lead.
-              | ([$r[@userDnsRuleCount@:][] | .domain_suffix? == ["onion"] or .domain? == ["use-application-dns.net"]]
+              ([$rest_dns[@userDnsRuleCount@:][]
+                 | .domain_suffix? == ["onion"] or .domain? == ["use-application-dns.net"]]
                  | index(false)
-                 // ($r[@userDnsRuleCount@:] | length)) as $onion
+                 // ($rest_dns[@userDnsRuleCount@:] | length)) as $onion
               | (@userDnsRuleCount@ + $onion) as $at
-              | .dns.rules = $r[:$at] + $route_dns + $r[$at + ($ARGS.named.static_dns_count // 0):]
+              | .dns.rules = $preserved_dns
+                  + $rest_dns[:$at]
+                  + [$route_dns[] | select(sing_box_bridge_dns | not)]
+                  + $rest_dns[$at + ($ARGS.named.static_dns_count // 0):]
             end
         end
       # The runtime rules' own rule sets, and geodata the configuration does not name.

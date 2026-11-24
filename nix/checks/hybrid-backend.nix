@@ -24,6 +24,11 @@ let
 
   inherit (fixtures)
     hybridBackendJqFilter
+    hybridDnsJqFilterFile
+    hybridDnsRouteModeRulesJson
+    hybridDnsTproxyConfigJson
+    hybridDnsUserJqFilterFile
+    hybridDnsUserTproxyConfigJson
     hybridFixture
     hybridPerAppTunConfig
     hybridPerAppTunStartScript
@@ -37,8 +42,27 @@ let
     hybridXrayRawStartScript
     singBoxTunConfig
     ;
+
+  fillTemplate = import ../../modules/proxy-suite/lib/fill-template.nix;
+  dnsRulesRuntime =
+    pkgs.runCommand "proxy-suite-hybrid-backend-check"
+      {
+        nativeBuildInputs = [ pkgs.jq ];
+      }
+      (
+        fillTemplate ./hybrid-backend/dns-rules.template.sh {
+          composeJq = pkgs.lib.escapeShellArg ../../modules/proxy-suite/service/script-blocks/routing-compose.jq;
+          routeModeRules = pkgs.lib.escapeShellArg hybridDnsRouteModeRulesJson;
+          tproxyConfig = pkgs.lib.escapeShellArg hybridDnsTproxyConfigJson;
+          jqFilter = pkgs.lib.escapeShellArg hybridDnsJqFilterFile;
+          userTproxyConfig = pkgs.lib.escapeShellArg hybridDnsUserTproxyConfigJson;
+          userJqFilter = pkgs.lib.escapeShellArg hybridDnsUserJqFilterFile;
+        }
+      );
 in
 {
+  inherit dnsRulesRuntime;
+
   assertions = [
     # -- hybrid backend: sing-box frontend with XRay loopback sidecar --
     (
@@ -126,6 +150,7 @@ in
       assert pkgs.lib.hasInfix "user: [$tag]" hybridXrayRawStartScript;
       assert pkgs.lib.hasInfix "{routing_mark: 2}" hybridXrayRawStartScript;
       assert pkgs.lib.hasInfix "sing_box_preserved_rules" hybridBackendJqFilter;
+      assert pkgs.lib.hasInfix "sing_box_preserved_dns" hybridBackendJqFilter;
       assert pkgs.lib.hasInfix "xray-dns-in" hybridBackendJqFilter;
       assert pkgs.lib.hasInfix "--backend hybrid" hybridSubscriptionStartScript;
       assert pkgs.lib.hasInfix "--backend hybrid" hybridSubscriptionUpdateScript;

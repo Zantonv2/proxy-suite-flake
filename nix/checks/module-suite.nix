@@ -381,6 +381,7 @@ in
   amneziawg-secret-manifest = amneziaWgChecks.manifest;
   amneziawg-unit-scripts = amneziaWgChecks.unitScripts;
   xray-jq-filter-runtime = xrayBackendChecks.runtime;
+  hybrid-backend = xrayBackendChecks.hybridBackend;
   tor-guard-runtime = torChecks.runtime;
   runtime-routing = runtimeRoutingChecks.runtime;
   quic-doh-runtime = quicDohChecks.runtime;

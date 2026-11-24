@@ -112,8 +112,9 @@ in
       assert pkgs.lib.hasInfix "all-bypass)" routeModeStartScript;
       assert pkgs.lib.hasInfix ".route.rules = (sing_box_preserved_rules + $route_rules)"
         routeModeBackendJqFilter;
-      # all-proxy and all-bypass keep proxy.dns.singBox.rules and fake IP.
-      assert pkgs.lib.hasInfix ".dns.rules = .dns.rules[:0]" routeModeBackendJqFilter;
+      # all-proxy and all-bypass keep proxy.dns.singBox.rules, fake IP and the bridge rule.
+      assert pkgs.lib.hasInfix ".dns.rules = $preserved_dns" routeModeBackendJqFilter;
+      assert pkgs.lib.hasInfix "$rest_dns[:0]" routeModeBackendJqFilter;
       true
     )
 
