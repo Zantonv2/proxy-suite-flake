@@ -35,6 +35,7 @@ let
       evalProxySuite
       mkTProxyConfig
       mkTunConfig
+      mkPerAppTunConfig
       shellValueByPrefix
       checkConstants
       ;

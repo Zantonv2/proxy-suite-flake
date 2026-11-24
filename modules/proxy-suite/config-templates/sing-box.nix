@@ -46,6 +46,10 @@ let
       fakeIp ? false,
       # Inbounds whose clients look names up in sing-box: .onion ones get a fake address there.
       onionFakeIpInbounds ? [ ],
+      # The hybrid backend's XRay sidecar resolves its own outbounds' servers through the
+      # xray-dns-in inbound. Those names are our servers, so they must not ride the tunnel
+      # that needs them: answer them from the direct resolver.
+      xrayDnsBridge ? false,
     }:
     let
       onionFakeIp = derived.torRouteOnion && onionFakeIpInbounds != [ ];
@@ -71,7 +75,16 @@ let
       ++ proxyCfg.dns.singBox.servers;
       # The route mode keeps the user's rules and fake IP, and may drop what sits between.
       rules =
-        proxyCfg.dns.singBox.rules
+        # Ahead of every other rule, user ones included. The only client of this loopback
+        # inbound is the XRay sidecar, and every name it asks for is one of our own servers:
+        # answering through "local" (detour null, so it escapes the TUN) breaks the recursion
+        # where the tunnel's servers could only be resolved through the tunnel. The trade-off
+        # is that the direct resolver sees those server hostnames, as it does on pure XRay.
+        lib.optional xrayDnsBridge {
+          inbound = [ "xray-dns-in" ];
+          server = "local";
+        }
+        ++ proxyCfg.dns.singBox.rules
         # No resolver knows .onion, and asking one leaks the name. A transparent client gets a
         # fake address that routes to Tor by name; everything else is told there is no such name.
         ++ lib.optionals derived.torRouteOnion (
@@ -212,6 +225,9 @@ let
       tunAutoRouteRuleIndex ? defaultTunAutoRouteRulePriority,
       tunAutoRedirect ? true,
       tunStrictRoute ? true,
+      # Routes "local" through the proxy outbound. The hybrid backend needs this false: its
+      # sidecar's server lookups are answered by "local" (mkDnsConfig's xrayDnsBridge), and
+      # sending those through the proxy would need the servers resolved first.
       forceLocalDnsViaProxy ? false,
       useOutboundRoutingMark ? false,
       enableClashApi ? clashApiEnabled,
@@ -236,6 +252,7 @@ let
           dns = mkDnsConfig {
             localDetour = if forceLocalDnsViaProxy then "proxy" else null;
             inherit useOutboundRoutingMark fakeIp;
+            xrayDnsBridge = enableXrayDnsBridge;
             onionFakeIpInbounds =
               lib.optional enableTun "tun-in"
               ++ lib.optionals enableTProxy ([ "tproxy-in" ] ++ lib.optional proxyCfg.ipv6 "tproxy-in6");

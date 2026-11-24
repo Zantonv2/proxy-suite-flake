@@ -4,6 +4,7 @@
   evalProxySuite,
   mkTProxyConfig,
   mkTunConfig,
+  mkPerAppTunConfig,
   shellValueByPrefix,
 }:
 
@@ -42,6 +43,28 @@ let
   ]);
   hybridTproxyConfig = mkTProxyConfig hybridFixture;
   hybridTunConfig = mkTunConfig hybridFixture;
+  hybridPerAppTunConfig = mkPerAppTunConfig hybridFixture;
+  singBoxFixture = evalProxySuite [
+    {
+      system.stateVersion = "26.05";
+      services.proxy-suite = {
+        enable = true;
+        proxy = {
+          enable = true;
+          outbounds = [
+            {
+              tag = "primary";
+              url = "vless://uuid@example.com:443?type=tcp&security=reality&pbk=pubkey&fp=qq&sni=last.fm&sid=8a54&flow=xtls-rprx-vision&encryption=none";
+            }
+          ];
+          tproxy.enable = true;
+          tun.enable = true;
+        };
+        perAppRouting.tun.enable = true;
+      };
+    }
+  ];
+  singBoxTunConfig = mkTunConfig singBoxFixture;
   hybridStartScript = startScript hybridFixture;
   hybridTunStartScript = unitScript hybridFixture "proxy-suite-tun";
   hybridPerAppTunStartScript = unitScript hybridFixture "proxy-suite-per-app-tun";
@@ -107,10 +130,12 @@ in
     hybridStartScript
     hybridSubscriptionStartScript
     hybridSubscriptionUpdateScript
+    hybridPerAppTunConfig
     hybridTproxyConfig
     hybridTunConfig
     hybridTunStartScript
     hybridXmuxStartScript
     hybridXrayRawStartScript
+    singBoxTunConfig
     ;
 }

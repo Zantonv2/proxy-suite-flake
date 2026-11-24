@@ -4,6 +4,7 @@
   evalProxySuite,
   mkTProxyConfig,
   mkTunConfig,
+  mkPerAppTunConfig,
   shellValueByPrefix,
   checkConstants,
 }:
@@ -16,6 +17,7 @@ let
       evalProxySuite
       mkTProxyConfig
       mkTunConfig
+      mkPerAppTunConfig
       shellValueByPrefix
       ;
   };
@@ -23,6 +25,7 @@ let
   inherit (fixtures)
     hybridBackendJqFilter
     hybridFixture
+    hybridPerAppTunConfig
     hybridPerAppTunStartScript
     hybridStartScript
     hybridSubscriptionStartScript
@@ -32,6 +35,7 @@ let
     hybridTunStartScript
     hybridXmuxStartScript
     hybridXrayRawStartScript
+    singBoxTunConfig
     ;
 in
 {
@@ -57,6 +61,12 @@ in
             (rule.action or "") == "hijack-dns" && (rule ? inbound) && builtins.elem "xray-dns-in" rule.inbound
           ) hybridTproxyConfig.route.rules
         );
+        bridgeDnsRule = {
+          inbound = [ "xray-dns-in" ];
+          server = "local";
+        };
+        isBridgeDnsRule =
+          rule: (rule.inbound or [ ]) == [ "xray-dns-in" ] && (rule.server or "") == "local";
       in
       assert hybridFixture.config.services.proxy-suite.proxy.backend == "hybrid";
       assert hybridTproxyConfig ? route;
@@ -72,6 +82,13 @@ in
           "tcp"
           "udp"
         ];
+      # The sidecar's own lookups answer from "local" (direct), ahead of every other rule.
+      assert builtins.head hybridTproxyConfig.dns.rules == bridgeDnsRule;
+      assert builtins.head hybridTunConfig.dns.rules == bridgeDnsRule;
+      assert builtins.head hybridPerAppTunConfig.dns.rules == bridgeDnsRule;
+      # Pure sing-box has no sidecar, so no bridge inbound or rule.
+      assert !(builtins.any isBridgeDnsRule singBoxTunConfig.dns.rules);
+      assert !(builtins.any (inbound: inbound.tag == "xray-dns-in") singBoxTunConfig.inbounds);
       assert pkgs.lib.hasInfix "/bin/sing-box run -c" hybridStartScript;
       assert pkgs.lib.hasInfix "/bin/xray run -c" hybridStartScript;
       assert pkgs.lib.hasInfix "xray-sidecar.json" hybridStartScript;
