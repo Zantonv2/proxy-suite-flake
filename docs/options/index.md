@@ -344,6 +344,7 @@ telegram, google, cloudflare, private and the like (pkgs/sing-geoip-extended.nix
       strategy = null;
     };
     enable = false;
+    failoverTolerance = 50000;
     groups = { };
     ipv6 = config.networking.enableIPv6;
     listener = {

@@ -50,6 +50,12 @@ in
       assert pkgs.lib.hasInfix "proxy groups watch" unit.serviceConfig.ExecStart;
       assert pkgs.lib.hasInfix ''"outbounds":["primary","second"]'' script;
       assert pkgs.lib.hasInfix "interrupt_exist_connections:true" script;
+      # Unwatched (the TUN instances), a failover group becomes sing-box's urltest with the
+      # guard tolerance, so only a dead member is replaced.
+      assert pkgs.lib.hasInfix "--argjson failoverTolerance 50000" script;
+      # The top-level failover wrapper (selection = "failover") gets the same guard where
+      # nothing watches it, instead of proxy.urlTest.tolerance.
+      assert pkgs.lib.hasInfix "--argjson tolerance 50000" script;
       # A chain may go through a group: the detour stage takes the group names as hops.
       assert pkgs.lib.hasInfix "--argjson declared '[\"pool\"]'" script;
       true

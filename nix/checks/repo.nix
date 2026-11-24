@@ -40,6 +40,7 @@ let
           url = "https://t";
           interval = "3m";
         };
+        failoverTolerance = 50000;
       };
       selectionMode = "urltest";
       hybridEnabled = false;
@@ -538,6 +539,40 @@ in
         inherit grouped selection;
       }
     );
+
+  # Group resolution, as outbound-groups.jq builds the sing-box groups: a failover group is a
+  # selector only where the watcher drives it; unwatched (the TUN and per-app instances) it is
+  # sing-box's urltest with the churn guard, so it moves only when the member in use dies.
+  outbound-groups-jq =
+    pkgs.runCommand "proxy-suite-outbound-groups-jq-check" { nativeBuildInputs = [ pkgs.jq ]; }
+      ''
+        resolve() {
+          jq -c -f ${../../modules/proxy-suite/outbound-groups.jq} \
+            --argjson groups "$1" --argjson watched "$2" \
+            --argjson priority '{}' --argjson disabled '[]' --argjson pins '{}' \
+            --arg url https://t --arg interval 3m \
+            --argjson tolerance 50 --argjson failoverTolerance 50000 \
+            <<< '{"tags": ["a", "b"], "sources": {}, "detours": {}}'
+        }
+        FAILOVER='{"g": {"outbounds": ["a", "b"], "subscriptions": [], "match": [],
+          "strategy": "failover", "failback": false, "interval": null}}'
+        URLTEST='{"g": {"outbounds": ["a", "b"], "subscriptions": [], "match": [],
+          "strategy": "urltest", "failback": false, "interval": null}}'
+        # Nothing watches the group: urltest, the guard tolerance, and the failover 30s interval
+        # so death is still noticed; urltest leaves interrupt_exist_connections off.
+        resolve "$FAILOVER" false \
+          | jq -e '.outbounds[0] | .type == "urltest" and .tolerance == 50000
+              and .interval == "30s" and (has("interrupt_exist_connections") | not)' > /dev/null
+        # Watched: the selector the watcher switches, cutting a member it leaves.
+        resolve "$FAILOVER" true \
+          | jq -e '.outbounds[0] | .type == "selector" and .interrupt_exist_connections == true' > /dev/null
+        # A urltest group is untouched: it picks the fastest, by proxy.urlTest.tolerance, either way.
+        resolve "$URLTEST" false \
+          | jq -e '.outbounds[0] | .type == "urltest" and .tolerance == 50 and .interval == "3m"' > /dev/null
+        resolve "$URLTEST" true \
+          | jq -e '.outbounds[0] | .type == "urltest" and .tolerance == 50 and .interval == "3m"' > /dev/null
+        touch $out
+      '';
 
   # The spool is group-writable and the backend privileged: a runtime JSON outbound naming a program
   # or a file to read or write is left out, and a runtime AmneziaWG port must be a port.

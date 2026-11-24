@@ -262,5 +262,22 @@ in
         example = 100;
       };
     };
+
+    failoverTolerance = mkOption {
+      type = types.ints.between 1 50000;
+      default = 50000;
+      description = ''
+        The "do not churn" guard, in milliseconds: how much slower the member in use may be than
+        another before a failover group replaces it where nothing watches the group (the TUN and
+        per-app instances, where sing-box's own urltest is the group). It is not a quality knob.
+        At 50000 no working member can beat the one in use, so the group moves only when that
+        member fails its check. Watched instances switch through the Clash API and ignore this.
+
+        Kept at or below 50000 because sing-box stores the tolerance as an unsigned 16-bit
+        number and adds the member's measured delay to it: the URL test times out at 15 s, so a
+        larger guard would wrap around and let a fast member replace a slow one.
+      '';
+      example = 45000;
+    };
   };
 }

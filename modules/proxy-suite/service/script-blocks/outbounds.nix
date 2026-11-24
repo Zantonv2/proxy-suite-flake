@@ -966,6 +966,7 @@ let
             --arg url ${lib.escapeShellArg proxyCfg.urlTest.url} \
             --arg interval ${lib.escapeShellArg proxyCfg.urlTest.interval} \
             --argjson tolerance ${toString singBoxCfg.urlTest.tolerance} \
+            --argjson failoverTolerance ${toString proxyCfg.failoverTolerance} \
             --argjson watched "''${GROUPS_WATCHED:-true}")
         GROUPS_LOOP_DROP=$(${jq} -c --argjson g "$GROUPS_CONFIG_JSON" '[.loops[] | select($g[.].runtime == true)]' <<< "$GROUPS_RESULT")
         if [ "$GROUPS_LOOP_DROP" != '[]' ]; then
@@ -1126,10 +1127,12 @@ let
             fi
             if [ -z "$PINNED_OUTBOUND" ] && [ "''${GROUPS_WATCHED:-true}" != true ]; then
               # No Clash API here for the watcher to drive: sing-box's own urltest instead.
+              # Failover is sticky: the guard tolerance dwarfs any real delay difference, so a
+              # working exit is never beaten and only a dead one is replaced.
               WRAPPER=$(${jq} -n \
                 --slurpfile tags <(printf '%s' "$SELECTABLE_TAGS_JSON") \
                 --arg url ${lib.escapeShellArg proxyCfg.urlTest.url} \
-                --argjson tolerance ${toString singBoxCfg.urlTest.tolerance} \
+                --argjson tolerance ${toString proxyCfg.failoverTolerance} \
                 '{type:"urltest",tag:"proxy",outbounds:$tags[0],url:$url,interval:"30s",tolerance:$tolerance}')
             else
               WRAPPER=$(${jq} -n \

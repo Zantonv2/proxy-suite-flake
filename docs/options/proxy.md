@@ -47,6 +47,7 @@ Part of the [proxy-suite options reference](./index.md).
       - [rules](#services-proxy-suite-proxy-dns-singbox-rules)
       - [servers](#services-proxy-suite-proxy-dns-singbox-servers)
     - [strategy](#services-proxy-suite-proxy-dns-strategy)
+  - [failoverTolerance](#services-proxy-suite-proxy-failovertolerance)
   - [groups](#services-proxy-suite-proxy-groups)
     - `<name>`
       - [failback](#services-proxy-suite-proxy-groups-name-failback)
@@ -536,6 +537,23 @@ Which IP versions to resolve\. Use ` ipv4_only ` if the uplink has no IPv6\. sin
 **Type:** null or one of “prefer_ipv4”, “prefer_ipv6”, “ipv4_only”, “ipv6_only”\
 **Default:** `null`\
 **Example:** `"ipv4_only"`
+
+<a id="services-proxy-suite-proxy-failovertolerance"></a>
+## services\.proxy-suite\.proxy\.failoverTolerance
+
+The “do not churn” guard, in milliseconds: how much slower the member in use may be than
+another before a failover group replaces it where nothing watches the group (the TUN and
+per-app instances, where sing-box’s own urltest is the group)\. It is not a quality knob\.
+At 50000 no working member can beat the one in use, so the group moves only when that
+member fails its check\. Watched instances switch through the Clash API and ignore this\.
+
+Kept at or below 50000 because sing-box stores the tolerance as an unsigned 16-bit
+number and adds the member’s measured delay to it: the URL test times out at 15 s, so a
+larger guard would wrap around and let a fast member replace a slow one\.
+
+**Type:** integer between 1 and 50000 (both inclusive)\
+**Default:** `50000`\
+**Example:** `45000`
 
 <a id="services-proxy-suite-proxy-groups"></a>
 ## services\.proxy-suite\.proxy\.groups
