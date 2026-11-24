@@ -887,7 +887,9 @@ let
         # Tells proxy-suite-outbound-groups at once, so a failover group this outbound is in
         # moves off it now rather than at its next test.
         hint() {
-          local health="${runtimeDir}/proxy-suite-outbound-groups/health"
+          # The directory every group watcher reads: the local listener's and, with
+          # proxy.tun.watchGroups, the TUN instances'.
+          local health="${derived.constants.groupsHintDir}"
           local hint="$health/$profile_name"
           [[ -d $health ]] || return 0
           # Never through a symlink the service user's group left: O_EXCL (noclobber), touch -h.
@@ -913,15 +915,25 @@ let
           [[ -n $(${pkgs.iproute2}/bin/ip -4 -o addr show dev "$interface") ]] && probe_egress=1
           misses=0
           last_session=-300
-          # The mark is refreshed every probe while it stands; one left by an earlier run is void.
-          no_ipv4_mark="${runtimeDir}/proxy-suite-outbound-groups/no-ipv4/$profile_name"
-          ${pkgs.coreutils}/bin/rm -f -- "$no_ipv4_mark"
+          # One mark per watcher: the local listener's, and each TUN instance's. Refreshed
+          # every probe while it stands; one left by an earlier run is void.
+          no_ipv4_dirs="${lib.concatStringsSep " " derived.groupsWatchNoIpv4Dirs}"
+          remove_no_ipv4_marks() {
+            local directory
+            for directory in $no_ipv4_dirs; do
+              ${pkgs.coreutils}/bin/rm -f -- "$directory/$profile_name"
+            done
+          }
+          remove_no_ipv4_marks
           no_ipv4=0
           ipv4_passes=0
           mark_no_ipv4() {
-            # Root's directory, and the watcher's: it comes and goes with that unit.
-            [[ -d ''${no_ipv4_mark%/*} && ! -L ''${no_ipv4_mark%/*} ]] || return 0
-            ${pkgs.coreutils}/bin/touch -- "$no_ipv4_mark" 2>/dev/null || true
+            # Root's directories, and each watcher's: they come and go with those units.
+            local directory
+            for directory in $no_ipv4_dirs; do
+              [[ -d $directory && ! -L $directory ]] || continue
+              ${pkgs.coreutils}/bin/touch -- "$directory/$profile_name" 2>/dev/null || true
+            done
           }
         ''}
         stale=0
@@ -944,7 +956,7 @@ let
               if (( no_ipv4 && ++ipv4_passes >= 40 )); then
                 echo "proxy-suite: AmneziaWG profile '$profile_name' has carried IPv4 for ten minutes; failover groups may use it again" >&2
                 no_ipv4=0
-                ${pkgs.coreutils}/bin/rm -f -- "$no_ipv4_mark"
+                remove_no_ipv4_marks
               fi
             else
               ipv4_passes=0

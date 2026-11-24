@@ -10,7 +10,9 @@
 
 let
   inherit (derived.constants) serviceUser runAsServiceUser ifPrivileged;
-  hintDir = "${derived.constants.runtimeDir}/proxy-suite-outbound-groups/health";
+  # Every group watcher reads it (the local listener's and, with proxy.tun.watchGroups, the TUN
+  # instances'), so one hint reaches whichever backend carries the group.
+  hintDir = derived.constants.groupsHintDir;
   # Which of its endpoint candidates each tunnel is on, <tag>.endpoint: kept across restarts
   # and reboots, so the one that worked is tried first.
   endpointStateDir = "${derived.constants.stateDir}/wg-tunnel";
@@ -282,8 +284,8 @@ let
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";
-        # The watchdog's hints go to proxy-suite-outbound-groups' directory, which comes and
-        # goes with that unit: a bind of the directory itself would go stale.
+        # The watchdog's hints go to the shared hint directory, which comes and goes with the
+        # watchers' units: a bind of the directory itself would go stale.
         ReadWritePaths = [ derived.constants.runtimeDir ];
         ProtectKernelTunables = true;
         ProtectControlGroups = true;

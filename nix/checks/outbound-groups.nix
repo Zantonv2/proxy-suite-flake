@@ -38,6 +38,82 @@ let
     }
   ];
   script = startScript grouped;
+  # A TUN with the same failover groups but the option off: the default path.
+  plainTun = evalProxySuite [
+    baseModule
+    {
+      services.proxy-suite.proxy = {
+        tun.enable = true;
+        selection = "failover";
+        outbounds = [
+          {
+            tag = "second";
+            url = "http://second.example.com:8080";
+          }
+        ];
+        groups.pool.outbounds = [
+          "primary"
+          "second"
+        ];
+        priority.pool = 1;
+      };
+    }
+  ];
+  plainTunScript = checkLib.unitScript plainTun "proxy-suite-tun";
+  plainTunConfig = checkLib.mkTunConfig plainTun;
+
+  # proxy.tun.watchGroups: an opt-in Clash API and watcher for the TUN. Off, nothing of this
+  # is generated and the TUN start script keeps setting GROUPS_WATCHED=false.
+  watched = evalProxySuite [
+    baseModule
+    {
+      services.proxy-suite.proxy = {
+        tun = {
+          enable = true;
+          watchGroups = true;
+        };
+        outbounds = [
+          {
+            tag = "second";
+            url = "http://second.example.com:8080";
+          }
+        ];
+        groups.pool.outbounds = [
+          "primary"
+          "second"
+        ];
+        priority.pool = 1;
+      };
+    }
+  ];
+  watchedTunConfig = checkLib.mkTunConfig watched;
+  watchedTunScript = checkLib.unitScript watched "proxy-suite-tun";
+  watchedUnit = watched.config.systemd.services.proxy-suite-outbound-groups-tun;
+
+  # proxy.tun.only: no local listener, so no listener watcher either; the TUN one is what runs.
+  tunOnly = evalProxySuite [
+    baseModule
+    {
+      services.proxy-suite.proxy = {
+        socks.enable = false;
+        tun = {
+          enable = true;
+          only = true;
+          watchGroups = true;
+        };
+        outbounds = [
+          {
+            tag = "second";
+            url = "http://second.example.com:8080";
+          }
+        ];
+        groups.pool.outbounds = [
+          "primary"
+          "second"
+        ];
+      };
+    }
+  ];
 in
 {
   assertions = [
@@ -52,6 +128,42 @@ in
       assert pkgs.lib.hasInfix "interrupt_exist_connections:true" script;
       # A chain may go through a group: the detour stage takes the group names as hops.
       assert pkgs.lib.hasInfix "--argjson declared '[\"pool\"]'" script;
+      true
+    )
+
+    # watchTun=false (the default): the TUN keeps urltest, with no Clash API and no watcher.
+    (
+      assert !(plainTunConfig ? experimental);
+      assert pkgs.lib.hasInfix "GROUPS_WATCHED=false" plainTunScript;
+      assert !(plainTun.config.systemd.services ? proxy-suite-outbound-groups-tun);
+      true
+    )
+
+    # watchTun=true: the TUN config carries its Clash API, its start script says so, and the
+    # watcher binds to it alone.
+    (
+      assert watchedTunConfig.experimental.clash_api.external_controller == "127.0.0.1:19181";
+      assert pkgs.lib.hasInfix "GROUPS_WATCHED=true" watchedTunScript;
+      assert builtins.elem "proxy-suite-tun.service" watchedUnit.bindsTo;
+      assert builtins.elem "proxy-suite-tun.service" watchedUnit.partOf;
+      assert builtins.elem "proxy-suite-tun.service" watchedUnit.wantedBy;
+      assert !(builtins.elem "proxy-suite-socks.service" watchedUnit.bindsTo);
+      assert watchedUnit.environment.GROUPS_WATCH_CLASH_API == "http://127.0.0.1:19181";
+      assert pkgs.lib.hasInfix "proxy-suite-tun/clash-secret"
+        watchedUnit.environment.GROUPS_WATCH_CLASH_SECRET;
+      assert pkgs.lib.hasInfix "proxy-suite-tun/outbounds.json"
+        watchedUnit.environment.GROUPS_WATCH_INVENTORY_FILE;
+      assert pkgs.lib.hasInfix "proxy-suite-outbound-groups-tun"
+        watchedUnit.environment.GROUPS_WATCH_STATE_DIR;
+      true
+    )
+
+    # On a TUN-only host the TUN watcher is the one that exists, bound to the TUN.
+    (
+      assert !(tunOnly.config.systemd.services ? proxy-suite-outbound-groups);
+      assert tunOnly.config.systemd.services ? proxy-suite-outbound-groups-tun;
+      assert builtins.elem "proxy-suite-tun.service"
+        tunOnly.config.systemd.services.proxy-suite-outbound-groups-tun.bindsTo;
       true
     )
 

@@ -184,6 +184,7 @@ Part of the [proxy-suite options reference](./index.md).
     - [interface](#services-proxy-suite-proxy-tun-interface)
     - [mtu](#services-proxy-suite-proxy-tun-mtu)
     - [only](#services-proxy-suite-proxy-tun-only)
+    - [watchGroups](#services-proxy-suite-proxy-tun-watchgroups)
   - urlTest
     - [interval](#services-proxy-suite-proxy-urltest-interval)
     - [tolerance](#services-proxy-suite-proxy-urltest-tolerance)
@@ -1731,6 +1732,24 @@ TUN interface MTU\.
 
 Run the global TUN alone, with no local SOCKS5/HTTP listener: ` proxy.socks.enable = false `\.
 For a host whose apps need no system proxy\. Requires ` proxy.tun.enable `\.
+
+**Type:** boolean\
+**Default:** `false`
+
+<a id="services-proxy-suite-proxy-tun-watchgroups"></a>
+## services\.proxy-suite\.proxy\.tun\.watchGroups
+
+Drive failover groups of the TUN instances through a Clash API of their own, as
+` proxy-suite-outbound-groups ` does for the local listener: each TUN backend gets a
+loopback API (127\.0\.0\.1:19181, per-app TUN 19180) with a secret drawn per start and
+root’s alone, and a watcher bound to that backend\.
+
+Off (the default), the TUN instances carry no Clash API for groups and a failover group
+works as sing-box’s own ` urltest ` there\. On a ` proxy.tun.only ` host this is what gives
+the TUN true failover; nothing changes for accounts that leave it off\.
+
+Only failover groups (and ` proxy.selection = "failover" `) are watched\. Requires the
+sing-box or hybrid backend\.
 
 **Type:** boolean\
 **Default:** `false`

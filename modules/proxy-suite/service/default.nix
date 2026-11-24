@@ -149,51 +149,97 @@ let
       inherit userControlAllows;
     }
   );
-  # `proxy-ctl proxy groups watch`: failover groups and "failover" selection, through the Clash API.
-  outboundGroupsUnit = lib.mkIf derived.outboundGroupsWatch {
-    services.proxy-suite.internal.services.proxy-suite-outbound-groups = {
-      description = "proxy-suite - move failover groups off outbounds that stop working";
-      after = [ "proxy-suite-socks.service" ];
-      bindsTo = [ "proxy-suite-socks.service" ];
-      wantedBy = [ "proxy-suite-socks.service" ];
-      serviceConfig = {
-        ExecStart = "${control.proxyCtl}/bin/proxy-ctl proxy groups watch";
-        Restart = "on-failure";
-        RestartSec = 5;
-        # health/ takes hints from watchdogs, no-ipv4/ their IPv4 verdicts; groups-state.json
-        # is for the front ends.
-        RuntimeDirectory = "proxy-suite-outbound-groups";
-        RuntimeDirectoryMode = "0755";
-      }
-      // lib.optionalAttrs cfg.host.privileged {
-        # health/ is the watchdogs' (root's and the service user's) to write to, not every
-        # local user's. no-ipv4/ is root's alone: its marks take a member out, not just test it.
-        # Made here, with the capabilities the watcher lacks.
-        ExecStartPre = [
-          "+${pkgs.coreutils}/bin/install -d -m 1730 -o root -g ${constants.serviceUser} ${constants.runtimeDir}/proxy-suite-outbound-groups/health"
-          "+${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root ${constants.runtimeDir}/proxy-suite-outbound-groups/no-ipv4"
-        ];
-      }
-      // {
-        NoNewPrivileges = true;
-        PrivateTmp = true;
-        # Root without capabilities still owns the disks' device nodes.
-        PrivateDevices = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        CapabilityBoundingSet = [ "" ];
+  # `proxy-ctl proxy groups watch`: failover groups and "failover" selection, through the
+  # backend's Clash API. One unit per instance it drives, PartOf/BindsTo that backend alone: on
+  # a TUN-only host there is no socks unit to require, and the TUN watcher is the one that runs.
+  mkGroupsWatchUnit =
+    {
+      name,
+      backend,
+      environment ? { },
+      description ? "proxy-suite - move failover groups off outbounds that stop working",
+    }:
+    let
+      stateDir = "${constants.runtimeDir}/${name}";
+    in
+    {
+      services.proxy-suite.internal.services.${name} = {
+        inherit description;
+        after = [ "${backend}.service" ];
+        bindsTo = [ "${backend}.service" ];
+        partOf = [ "${backend}.service" ];
+        wantedBy = [ "${backend}.service" ];
+        environment = environment // {
+          GROUPS_HINT_DIR = constants.groupsHintDir;
+          GROUPS_WATCH_STATE_DIR = stateDir;
+        };
+        serviceConfig = {
+          ExecStart = "${control.proxyCtl}/bin/proxy-ctl proxy groups watch";
+          Restart = "on-failure";
+          RestartSec = 5;
+          # health/ takes hints from watchdogs, no-ipv4/ their IPv4 verdicts; groups-state.json
+          # is for the front ends.
+          RuntimeDirectory = name;
+          RuntimeDirectoryMode = "0755";
+        }
+        // lib.optionalAttrs cfg.host.privileged {
+          # health/ is the watchdogs' (root's and the service user's) to write to, not every
+          # local user's. no-ipv4/ is root's alone: its marks take a member out, not just test
+          # it. The shared hint directory is the watchdogs' too, and every watcher reads it.
+          # Made here, with the capabilities the watcher lacks.
+          ExecStartPre = [
+            "+${pkgs.coreutils}/bin/install -d -m 1730 -o root -g ${constants.serviceUser} ${stateDir}/health"
+            "+${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root ${stateDir}/no-ipv4"
+            "+${pkgs.coreutils}/bin/install -d -m 1730 -o root -g ${constants.serviceUser} ${constants.groupsHintDir}"
+          ];
+        }
+        // {
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          # Root without capabilities still owns the disks' device nodes.
+          PrivateDevices = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          ProtectClock = true;
+          ProtectControlGroups = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          ProtectKernelTunables = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+          CapabilityBoundingSet = [ "" ];
+        };
       };
     };
-  };
+
+  outboundGroupsUnits = lib.mkMerge [
+    (lib.mkIf derived.outboundGroupsWatch (mkGroupsWatchUnit {
+      name = "proxy-suite-outbound-groups";
+      backend = "proxy-suite-socks";
+    }))
+    (lib.mkIf derived.globalTunGroupsWatch (mkGroupsWatchUnit {
+      name = "proxy-suite-outbound-groups-tun";
+      backend = "proxy-suite-tun";
+      description = "proxy-suite - move failover groups off outbounds that stop working (TUN)";
+      environment = {
+        GROUPS_WATCH_CLASH_API = "http://127.0.0.1:${toString constants.globalTunClashApiPort}";
+        GROUPS_WATCH_CLASH_SECRET = "${constants.runtimeDir}/proxy-suite-tun/clash-secret";
+        GROUPS_WATCH_INVENTORY_FILE = "${constants.runtimeDir}/proxy-suite-tun/outbounds.json";
+      };
+    }))
+    (lib.mkIf derived.perAppTunGroupsWatch (mkGroupsWatchUnit {
+      name = "proxy-suite-outbound-groups-per-app-tun";
+      backend = "proxy-suite-per-app-tun";
+      description = "proxy-suite - move failover groups off outbounds that stop working (per-app TUN)";
+      environment = {
+        GROUPS_WATCH_CLASH_API = "http://127.0.0.1:${toString constants.perAppTunClashApiPort}";
+        GROUPS_WATCH_CLASH_SECRET = "${constants.runtimeDir}/proxy-suite-per-app-tun/clash-secret";
+        GROUPS_WATCH_INVENTORY_FILE = "${constants.runtimeDir}/proxy-suite-per-app-tun/outbounds.json";
+      };
+    }))
+  ];
 
   # The Clash API's secret is root's: members of the userControl groups reach the API through
   # this, and only for what their scopes cover (proxy_ctl.py, _broker_allows).
@@ -366,7 +412,7 @@ let
 in
 lib.mkMerge [
   autoProxyUnits
-  outboundGroupsUnit
+  outboundGroupsUnits
   clashBrokerUnit
   connectionLogUnit
   aclUnit

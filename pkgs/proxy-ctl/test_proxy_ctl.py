@@ -735,6 +735,46 @@ class GroupWatchTest(EnvTest):
         open(os.path.join(health, "warp-1"), "w").close()
         self.assertEqual(self.watch.hints(), ["warp-1"])
 
+    def instance(self, **kwargs):
+        return ctl.GroupWatch(
+            clash=self.clash,
+            clock=lambda: self.clock[0],
+            wall=lambda: 1000.0,
+            state_dir=self.path("tun-groups"),
+            hint_dir=self.path("shared-hints"),
+            nows=lambda: dict(self.nows),
+            **kwargs,
+        )
+
+    def test_an_instance_keeps_its_own_state_and_reads_shared_hints(self):
+        watch = self.instance()
+        state = self.path("tun-groups")
+        shared = self.path("shared-hints")
+        os.makedirs(os.path.join(state, "health"))
+        os.makedirs(os.path.join(state, "no-ipv4"))
+        os.makedirs(shared)
+        os.chmod(os.path.join(state, "no-ipv4"), 0o755)
+        # Its own no-ipv4 marks decide, and the local listener's directory is not read.
+        open(os.path.join(state, "no-ipv4", "warp-1"), "w").close()
+        self.assertTrue(watch.no_ipv4("warp-1"))
+        self.assertFalse(os.path.exists(self.path("proxy-suite-outbound-groups/no-ipv4/warp-1")))
+        # Its own health/ and the shared watchdog hints both count.
+        watch.hints()
+        open(os.path.join(shared, "warp-2"), "w").close()
+        self.assertEqual(watch.hints(), ["warp-2"])
+        self.assertEqual(watch.hints(), [])
+        # The state goes to its own directory, never the local listener's.
+        watch.write_state()
+        self.assertTrue(os.path.exists(os.path.join(state, "groups-state.json")))
+        self.assertFalse(os.path.exists(self.path("proxy-suite-outbound-groups/groups-state.json")))
+
+    def test_an_instance_reads_only_its_own_inventory(self):
+        inventory = {"selection": "failover", "groups": {}, "top": ["warp-1"]}
+        path = self.write("tun-outbounds.json", inventory)
+        self.patch("_outbound_inventory", lambda: {"selection": "first"})
+        watch = self.instance(inventory_file=path)
+        self.assertEqual(watch.inventory(), inventory)
+
     def test_group_files_and_priority(self):
         os.environ["RUNTIME_OUTBOUNDS_DIR"] = self.path("obd")
         os.makedirs(self.path("obd"))
@@ -759,6 +799,55 @@ class GroupWatchTest(EnvTest):
         self.assertEqual(saved("priority.json"), {"c": 10, "g": 20})
         run(ctl.cmd_priority, "c", "--clear")
         self.assertEqual(saved("priority.json"), {"g": 20})
+
+
+class GroupsWatchInstanceTest(EnvTest):
+    """A TUN watcher's Clash API: explicit endpoint and secret, and fail closed."""
+
+    API = "http://127.0.0.1:19181"
+
+    def test_an_unreadable_secret_fails_closed_and_never_asks_the_broker(self):
+        os.environ["CLASH_BROKER"] = self.write("broker.sock", "")
+        with (
+            mock.patch.object(ctl, "_clash_direct") as direct,
+            mock.patch.object(ctl, "_clash_via_broker") as broker,
+        ):
+            endpoint = ctl._GroupsClash(self.API, self.path("missing-secret"))
+            self.assertEqual(endpoint("GET", "/proxies"), (0, None))
+            # An empty secret is no secret either.
+            empty = ctl._GroupsClash(self.API, self.write("empty", ""))
+            self.assertEqual(empty("GET", "/proxies"), (0, None))
+            direct.assert_not_called()
+            broker.assert_not_called()
+
+    def test_the_secret_is_read_from_its_file_and_sent_to_that_api_only(self):
+        secret = self.write("clash-secret", "0123456789abcdef\n")
+        with mock.patch.object(ctl, "_clash_direct", return_value=(200, {"proxies": {}})) as direct:
+            endpoint = ctl._GroupsClash(self.API, secret)
+            self.assertEqual(endpoint("GET", "/proxies"), (200, {"proxies": {}}))
+            direct.assert_called_once_with("GET", "/proxies", None, 10, "0123456789abcdef", api=self.API)
+
+    def test_the_instance_environment_is_all_or_nothing(self):
+        self.assertEqual(ctl._groups_watch_instance(), {})
+        instance = {
+            "GROUPS_WATCH_CLASH_API": self.API,
+            "GROUPS_WATCH_CLASH_SECRET": self.write("clash-secret", "s"),
+            "GROUPS_WATCH_INVENTORY_FILE": self.write("outbounds.json", "{}"),
+            "GROUPS_WATCH_STATE_DIR": self.path("tun-groups"),
+            "GROUPS_HINT_DIR": self.path("hints"),
+        }
+        with mock.patch.dict(os.environ, instance):
+            got = ctl._groups_watch_instance()
+        self.assertEqual(got["state_dir"], instance["GROUPS_WATCH_STATE_DIR"])
+        self.assertEqual(got["inventory_file"], instance["GROUPS_WATCH_INVENTORY_FILE"])
+        self.assertEqual(got["hint_dir"], instance["GROUPS_HINT_DIR"])
+        self.assertTrue(callable(got["clash"]))
+        self.assertTrue(callable(got["nows"]))
+        # Half an instance would otherwise read the local listener's state: refuse instead.
+        with mock.patch.dict(os.environ, {"GROUPS_WATCH_CLASH_API": self.API}):
+            status, _, err = run(ctl._groups_watch_instance)
+        self.assertEqual(status, 1)
+        self.assertIn("GROUPS_WATCH_CLASH_SECRET", err)
 
 
 # The verdict table, fed tuples measured on a real censored network.

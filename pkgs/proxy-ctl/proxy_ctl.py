@@ -2591,8 +2591,14 @@ def _outbound_groups():
 
 
 def _groups_dir():
-    """proxy-suite-outbound-groups' runtime dir: health/ for hints, groups-state.json for the front ends."""
+    """The local listener's group-watcher dir: health/ for hints, groups-state.json for the front ends."""
     return os.path.join(runtime_dir(), "proxy-suite-outbound-groups")
+
+
+def _groups_hint_dir():
+    """Hints every watcher reads: the WARP and AmneziaWG watchdogs write here, not into one
+    instance's health/ (they do not know, and must not need to, which watchers run)."""
+    return env("GROUPS_HINT_DIR", os.path.join(runtime_dir(), "proxy-suite-group-hints"))
 
 
 def _group_state():
@@ -2601,13 +2607,82 @@ def _group_state():
     return state if isinstance(state, dict) else {}
 
 
-def _group_nows():
+def _group_nows_with(clash):
     """{group: the member it uses now} for every sing-box group, the top-level "proxy" included."""
-    status, body = _clash("GET", "/proxies", timeout=5)
+    status, body = clash("GET", "/proxies", timeout=5)
     proxies = body.get("proxies") if status == 200 and isinstance(body, dict) else None
     if not isinstance(proxies, dict):
         return {}
     return {_s(name): _s(p["now"]) for name, p in proxies.items() if isinstance(p, dict) and p.get("now")}
+
+
+def _group_nows():
+    return _group_nows_with(_clash)
+
+
+class _GroupsClash:
+    """One instance's Clash API, and only it.
+
+    The endpoint, secret and inventory come from the unit that started the watcher
+    (GROUPS_WATCH_*): never from CLASH_API or CLASH_BROKER. A TUN watcher therefore cannot be
+    driven to the local listener's backend, and a secret that cannot be read means this watcher
+    does nothing rather than falling back to a broker that might answer for another instance.
+    """
+
+    def __init__(self, api, secret_file):
+        self.api = api
+        self.secret_file = secret_file
+        self.reported = False
+
+    def __call__(self, method, path, body=None, timeout=10):
+        secret = None
+        try:
+            with open(self.secret_file, encoding="utf-8") as f:
+                secret = f.read().strip()
+        except (OSError, UnicodeError, TypeError):
+            secret = None
+        if not secret:
+            if not self.reported:
+                print(
+                    f"proxy-suite: cannot read the Clash API secret ({self.secret_file}); "
+                    "failover groups are not watched",
+                    file=sys.stderr,
+                )
+                self.reported = True
+            return 0, None
+        self.reported = False
+        return _clash_direct(method, path, body, timeout, secret, api=self.api)
+
+
+def _groups_watch_instance():
+    """GroupWatch's arguments when its unit names an instance, {} for the local listener's.
+
+    A watcher started for a TUN instance must say which inventory, secret and state directory
+    it uses; none of them falls back to the local listener's.
+    """
+    api = env("GROUPS_WATCH_CLASH_API")
+    if not api:
+        return {}
+    missing = [
+        name
+        for name, value in (
+            ("GROUPS_WATCH_CLASH_SECRET", env("GROUPS_WATCH_CLASH_SECRET")),
+            ("GROUPS_WATCH_INVENTORY_FILE", env("GROUPS_WATCH_INVENTORY_FILE")),
+            ("GROUPS_WATCH_STATE_DIR", env("GROUPS_WATCH_STATE_DIR")),
+        )
+        if not value
+    ]
+    if missing:
+        die(f"proxy groups watch: {', '.join(missing)} not set for {api}")
+    clash = _GroupsClash(api, env("GROUPS_WATCH_CLASH_SECRET"))
+    return {
+        "clash": clash,
+        # The "now" of each group is this instance's too; never the local listener's.
+        "nows": lambda: _group_nows_with(clash),
+        "state_dir": env("GROUPS_WATCH_STATE_DIR"),
+        "hint_dir": _groups_hint_dir(),
+        "inventory_file": env("GROUPS_WATCH_INVENTORY_FILE"),
+    }
 
 
 def _duration(text, fallback=30.0):
@@ -2635,8 +2710,23 @@ class GroupWatch:
     tests. Unlike a hint, the mark decides, so it is taken only from there.
     """
 
-    def __init__(self, clash=None, clock=time.monotonic, wall=time.time):
+    def __init__(
+        self,
+        clash=None,
+        clock=time.monotonic,
+        wall=time.time,
+        state_dir=None,
+        hint_dir=None,
+        inventory_file=None,
+        nows=None,
+    ):
         self.clash = clash or _clash
+        # The local listener's unless a unit named an instance: a TUN watcher keeps its state
+        # apart from the local listener's, and reads the hints the watchdogs share.
+        self.state_dir = state_dir or _groups_dir()
+        self.hint_dir = hint_dir or _groups_hint_dir()
+        self.inventory_file = inventory_file
+        self.nows = nows or _group_nows
         self.clock = clock
         self.wall = wall
         self.health = {}  # tag -> {"up", "misses", "passes", "since"}
@@ -2645,6 +2735,13 @@ class GroupWatch:
         self.without_ipv4 = set()  # tags whose no-ipv4 mark was in force at their last test
         self.deferred = {}  # group -> connections that hold its failback back
         self.connections_unreachable = False  # logged already since the API last answered
+
+    def inventory(self):
+        """What the backend this watcher drives wrote. An instance's is explicit: never the
+        local listener's by fallback."""
+        if self.inventory_file:
+            return read_json_or(self.inventory_file, {})
+        return _outbound_inventory()
 
     @staticmethod
     def watched(inventory):
@@ -2683,7 +2780,7 @@ class GroupWatch:
         the directory this user's, nobody else able to write there."""
         if not tag or "/" in tag or tag in (".", ".."):
             return False
-        directory = os.path.join(_groups_dir(), "no-ipv4")
+        directory = os.path.join(self.state_dir, "no-ipv4")
         try:
             d = os.lstat(directory)
             f = os.lstat(os.path.join(directory, tag))
@@ -2769,22 +2866,27 @@ class GroupWatch:
     def hints(self):
         """Tags whose hint file appeared or changed since the last look. A watchdog's first
         miss makes the file: that is news too, or the group would wait for its next test.
-        run() takes a first look before its loop, so what was there already is not."""
-        directory = os.path.join(_groups_dir(), "health")
+        run() takes a first look before its loop, so what was there already is not.
+
+        This instance's own health/ holds what was left for it alone; the watchdogs share
+        groupsHintDir, and every watcher reads it, so a WARP or AmneziaWG hint reaches the TUN
+        watcher as well as the local listener's."""
         fresh = []
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            return fresh
         seen = {}
-        for name in names:
+        for directory in (os.path.join(self.state_dir, "health"), self.hint_dir):
             try:
-                mtime = os.lstat(os.path.join(directory, name)).st_mtime
+                names = os.listdir(directory)
             except OSError:
                 continue
-            if self.seen_hints.get(name) != mtime:
-                fresh.append(name)
-            seen[name] = mtime
+            for name in names:
+                path = os.path.join(directory, name)
+                try:
+                    mtime = os.lstat(path).st_mtime
+                except OSError:
+                    continue
+                if self.seen_hints.get(path) != mtime:
+                    fresh.append(name)
+                seen[path] = mtime
         # Only what is there now: names removed since are forgotten, not kept for good.
         self.seen_hints = seen
         return fresh
@@ -2832,7 +2934,7 @@ class GroupWatch:
                         results[tag] = self.test(tag, url)
                         self.record(tag, results[tag])
             if nows is None:
-                nows = _group_nows()
+                nows = self.nows()
             target, failback = self.pick(info, nows.get(name, ""), disabled)
             if target is None:
                 self.deferred.pop(name, None)
@@ -2861,22 +2963,23 @@ class GroupWatch:
         }
 
     def write_state(self):
-        path = os.path.join(_groups_dir(), "groups-state.json")
+        path = os.path.join(self.state_dir, "groups-state.json")
         try:
-            fd, tmp = tempfile.mkstemp(dir=_groups_dir(), prefix=".groups-state.")
+            fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=".groups-state.")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.state(_group_nows()), f)
+                json.dump(self.state(self.nows()), f)
                 os.fchmod(f.fileno(), 0o644)
             os.replace(tmp, path)
         except OSError:
             pass
 
     def run(self):
-        health = os.path.join(_groups_dir(), "health")
+        health = os.path.join(self.state_dir, "health")
         # Watchdogs run as other users (the WARP tunnel as the service user). A hint only makes
         # this test sooner, so they may leave one; nobody may list or remove another's. As
         # root, the unit makes it first, for the service user's group alone.
         try:
+            os.makedirs(self.state_dir, exist_ok=True)
             os.mkdir(health)
             os.chmod(health, 0o1733)
         except FileExistsError:
@@ -2884,13 +2987,20 @@ class GroupWatch:
         # The watchdogs' no-IPv4 marks decide, so the directory is this user's alone; as root,
         # the unit makes it first. no_ipv4() ignores it if it is anyone else's or writable.
         try:
-            os.mkdir(os.path.join(_groups_dir(), "no-ipv4"), 0o755)
+            os.mkdir(os.path.join(self.state_dir, "no-ipv4"), 0o755)
+        except FileExistsError:
+            pass
+        # The shared hint directory is the watchdogs'; as root the unit makes it first. Every
+        # watcher reads it, so a hint reaches each backend that carries the group.
+        try:
+            os.mkdir(self.hint_dir)
+            os.chmod(self.hint_dir, 0o1733)
         except FileExistsError:
             pass
         self.hints()  # what is there already is no news
         last_state = 0.0
         while True:
-            inventory = _outbound_inventory()
+            inventory = self.inventory()
             fresh = self.hints()
             if inventory:
                 self.step(inventory, fresh)
@@ -3013,8 +3123,9 @@ def cmd_groups(verb="list", *args):
     if verb == "list":
         _groups_list()
     elif verb == "watch":
-        # proxy-suite-outbound-groups' ExecStart.
-        GroupWatch().run()
+        # proxy-suite-outbound-groups' ExecStart, for the local listener or (GROUPS_WATCH_*) a
+        # TUN instance of its own.
+        GroupWatch(**_groups_watch_instance()).run()
     elif verb == "add":
         rest, opts = _group_options(args, GROUP_ADD_SHAPE)
         if not rest:

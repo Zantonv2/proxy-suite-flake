@@ -19,6 +19,8 @@ let
     perAppPinSlots
     perAppPinTproxy
     perAppPinTun
+    globalTunGroupsWatch
+    perAppTunGroupsWatch
     singBoxLogLevel
     connectionLogEnabled
     mitmCfg
@@ -491,8 +493,9 @@ in
     tunAutoRedirect = true;
     tunStrictRoute = true;
     forceLocalDnsViaProxy = false;
-    # Only for debug.connectionLog to read the connections.
-    enableClashApi = connectionLogEnabled;
+    # debug.connectionLog reads the connections; proxy.tun.watchGroups drives its failover
+    # groups through it, with a secret drawn per start.
+    enableClashApi = connectionLogEnabled || globalTunGroupsWatch;
     clashApiPort = constants.globalTunClashApiPort;
     xrayDnsBridgePort = xrayDnsBridgePorts.tun;
     fakeIpCache = "tun";
@@ -504,8 +507,9 @@ in
     tunAddress = perAppRoutingTun.address;
     tunIPv6Address = constants.perAppTunIPv6Address;
     pins = if perAppPinTun then tunPins else null;
-    # The pins' selectors are switched through it; debug.connectionLog reads the connections.
-    enableClashApi = perAppPinTun || connectionLogEnabled;
+    # The pins' selectors are switched through it; debug.connectionLog reads the connections;
+    # proxy.tun.watchGroups drives its failover groups through it.
+    enableClashApi = perAppPinTun || connectionLogEnabled || perAppTunGroupsWatch;
     clashApiPort = constants.perAppTunClashApiPort;
     tunMtu = perAppRoutingTun.mtu;
     tunAutoRoute = false;
