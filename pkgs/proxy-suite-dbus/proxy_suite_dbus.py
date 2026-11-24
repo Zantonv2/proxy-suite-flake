@@ -431,6 +431,22 @@ def sanitize_inventory(value: Any) -> dict[str, Any] | None:
 # --- payloads ----------------------------------------------------------------
 
 
+def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep each row's machine fields typed, whatever proxy-ctl version answered.
+
+    Older proxy-ctl rows carry no "now": the group's selected member tag is then unknown,
+    not something the daemon can recompute from marks.
+    """
+    if not isinstance(rows, list):
+        return rows
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        now = row.get("now")
+        row["now"] = now if isinstance(now, str) else ""
+    return rows
+
+
 def mark_rows(
     rows: list[dict[str, Any]], inventory: dict[str, Any], status: Any
 ) -> list[dict[str, Any]]:
@@ -546,6 +562,7 @@ def fallback_rows(inventory: dict[str, Any]) -> list[dict[str, Any]]:
                 "reputation": "-",
                 "runtime": False,
                 "disabled": tag in disabled,
+                "now": "",
             }
         )
         if not isinstance(group, dict) or tag in path:
@@ -640,6 +657,7 @@ def build_outbounds(config: Config, status: Any = None) -> dict[str, Any]:
         summary = summary or ("TUN inventory (no socks backend)" if backend == "tun" else "")
     if chosen is not None:
         rows = mark_rows(rows, chosen, status)
+    rows = normalize_rows(rows)
 
     payload: dict[str, Any] = {
         "schemaVersion": config.schema_version,

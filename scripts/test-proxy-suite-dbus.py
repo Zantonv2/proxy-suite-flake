@@ -110,10 +110,31 @@ class UnitTests(unittest.TestCase):
         # The daemon fills the marks and booleans the D-Bus contract promises.
         self.assertEqual(
             payload["rows"],
-            [{**rows[0], "mark": "", "pinned": False, "current": False, "disabled": False}],
+            [{**rows[0], "mark": "", "pinned": False, "current": False, "disabled": False, "now": ""}],
         )
         self.assertEqual(payload["summary"], "Selection: failover")
         self.assertEqual(payload["inventories"]["socks"]["url"], "https://www.gstatic.com/generate_204")
+
+    def test_outbounds_rows_carry_now_for_groups(self):
+        self.inventory()
+        # An older proxy-ctl has no "now" on any row; a newer one carries the group's
+        # selected member. The daemon fills in only what is missing.
+        rows = [
+            {"key": "home", "tag": "home", "group": True, "parent": "", "mark": "", "disabled": False, "notes": "using home-2", "now": "home-2"},
+            {"key": "home/home-1", "tag": "home-1", "group": False, "parent": "home", "mark": "", "disabled": False},
+            {"key": "home/home-2", "tag": "home-2", "group": False, "parent": "home", "mark": "", "disabled": False, "now": ""},
+        ]
+        with mock.patch.object(
+            daemon, "run_proxy_ctl", return_value=(json.dumps([rows, ""]), None)
+        ):
+            payload = daemon.build_outbounds(
+                self.cfg, {"proxy": {"active": True}, "pinnedTag": "", "currentTag": "home-2"}
+            )
+        by_tag = {row["tag"]: row for row in payload["rows"]}
+        self.assertEqual(by_tag["home"]["now"], "home-2")
+        self.assertEqual(by_tag["home-1"]["now"], "")
+        self.assertEqual(by_tag["home-2"]["now"], "")
+        self.assertEqual(by_tag["home"]["notes"], "using home-2")
 
     def test_outbounds_falls_back_to_the_tun_inventory(self):
         tun = self.inventory("proxy-suite-tun", {

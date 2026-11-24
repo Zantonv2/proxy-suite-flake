@@ -20,6 +20,7 @@ import urllib.parse
 from unittest import mock
 
 import proxy_ctl as ctl
+import proxy_model as model
 
 
 def setUpModule():
@@ -2728,6 +2729,30 @@ class OutboundTestTest(EnvTest):
         status, _, err = run(ctl.cmd_outbounds, "test", "--ping")
         self.assertEqual(status, 0)
         self.assertIn("proxy-suite group, or re-run with sudo", err)
+
+
+class OutboundRowsTest(EnvTest):
+    def test_a_group_row_carries_the_member_it_uses_now(self):
+        inventory = {
+            "pinned": "",
+            "sources": {"home-1": "sub:main", "home-2": "sub:main"},
+            "groups": {"home": {"strategy": "failover", "members": ["home-1", "home-2"], "pinned": ""}},
+            "top": ["home"],
+        }
+        self.patch("_outbound_inventory", lambda: inventory)
+        self.patch("_group_nows", lambda: {"home": "home-2"})
+        self.patch("_outbound_current", lambda: "home-2")
+        self.patch("_outbound_disabled", lambda: [])
+        self.patch("_group_state", lambda: {})
+        self.patch("_reputation_by_tag", lambda: {})
+        self.patch("_runtime_tags", lambda kind: [])
+        by_tag = {row["tag"]: row for row in model.outbound_rows(None)}
+        # The group says which member it is using; a member row is not a group's pick.
+        self.assertEqual(by_tag["home"]["now"], "home-2")
+        self.assertNotIn("now", by_tag["home-1"])
+        self.assertNotIn("now", by_tag["home-2"])
+        # The human note is unchanged.
+        self.assertEqual(by_tag["home"]["notes"], "using home-2")
 
 
 class InboundManagerTest(EnvTest):
