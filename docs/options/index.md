@@ -426,6 +426,7 @@ telegram, google, cloudflare, private and the like (pkgs/sing-geoip-extended.nix
       interface = "singtun0";
       mtu = 1400;
       only = false;
+      watchGroups = false;
     };
     urlTest = {
       interval = "3m";

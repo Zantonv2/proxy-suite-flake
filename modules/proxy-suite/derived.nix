@@ -723,7 +723,28 @@ let
   groupTags = builtins.attrNames proxyCfg.groups;
   # proxy-suite-outbound-groups moves failover groups, and "failover" selection, along. Runtime
   # groups can be failover too, so it runs with every Clash API; with nothing to watch it idles.
-  outboundGroupsWatch = proxyEnabled && clashApiEnabled;
+  # It binds to the backend it drives: the local listener when there is one, the TUN otherwise.
+  outboundGroupsWatch = proxyEnabled && clashApiEnabled && socksEnabled;
+  # proxy.tun.watchGroups: an opt-in watcher per TUN instance, each with its Clash API. Off
+  # (the default), the TUN instances keep sing-box's own urltest for failover groups.
+  tunGroupsWatch = proxyEnabled && singBoxEnabled && proxyCfg.tun.watchGroups;
+  # At least one failover group (or "failover" selection) for the TUN watchers to drive: with
+  # none, the instances get no Clash API and no watcher, so nothing is exposed for nothing.
+  hasTunWatchedGroups =
+    tunGroupsWatch
+    && (
+      builtins.any (group: group.strategy == "failover") (builtins.attrValues proxyCfg.groups)
+      || selectionMode == "failover"
+    );
+  globalTunGroupsWatch = hasTunWatchedGroups && globalTun.enable;
+  perAppTunGroupsWatch = hasTunWatchedGroups && perAppRoutingTun.enable;
+  # Every watcher that will run: its state dir, and the no-ipv4/ directories the AmneziaWG
+  # watchdog leaves its verdicts in (one per watcher, so each instance honours them).
+  groupsWatchStateDirs =
+    lib.optional outboundGroupsWatch constants.groupsStateDir
+    ++ lib.optional globalTunGroupsWatch constants.tunGroupsStateDir
+    ++ lib.optional perAppTunGroupsWatch constants.perAppTunGroupsStateDir;
+  groupsWatchNoIpv4Dirs = map (directory: "${directory}/no-ipv4") groupsWatchStateDirs;
   # proxy-suite-clash-api: the Clash API for those in the groups, as their scopes allow; the
   # secret itself stays root's. With listener.auth alone, userControl.group only reads.
   clashBrokerEnabled =
@@ -1305,6 +1326,14 @@ let
     # Written by every backend start script; proxy-ctl reads the socks copy.
     outboundInventoryFile = "${runtimeDir}/proxy-suite-socks/outbounds.json";
     clashBrokerSocket = "${runtimeDir}/proxy-suite-clash/api.sock";
+    # A group watcher's state: groups-state.json for the front ends, health/ from the watchdogs,
+    # no-ipv4/ their verdicts. One per instance it drives, so a TUN watcher never reads (or
+    # writes) the local listener's. groupsHintDir is shared by the watchdogs and read by every
+    # watcher: a WARP or AmneziaWG hint reaches each one, whichever backend carries the group.
+    groupsStateDir = "${runtimeDir}/proxy-suite-outbound-groups";
+    tunGroupsStateDir = "${runtimeDir}/proxy-suite-outbound-groups-tun";
+    perAppTunGroupsStateDir = "${runtimeDir}/proxy-suite-outbound-groups-per-app-tun";
+    groupsHintDir = "${runtimeDir}/proxy-suite-group-hints";
 
     inboundStatsApiSocket = "${runtimeDir}/proxy-suite-inbounds/api/stats.sock";
     # Mark and table sending the AmneziaWG listeners' diverted packets to the local stack,
@@ -1627,6 +1656,12 @@ in
     subscriptionTags
     groupTags
     outboundGroupsWatch
+    tunGroupsWatch
+    hasTunWatchedGroups
+    globalTunGroupsWatch
+    perAppTunGroupsWatch
+    groupsWatchStateDirs
+    groupsWatchNoIpv4Dirs
     clashBrokerEnabled
     clashBrokerGroups
     hasSubscriptions

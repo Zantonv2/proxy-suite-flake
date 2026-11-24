@@ -34,5 +34,23 @@ in
       default = 1400;
       description = "TUN interface MTU.";
     };
+
+    watchGroups = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Drive failover groups of the TUN instances through a Clash API of their own, as
+        `proxy-suite-outbound-groups` does for the local listener: each TUN backend gets a
+        loopback API (127.0.0.1:19181, per-app TUN 19180) with a secret drawn per start and
+        root's alone, and a watcher bound to that backend.
+
+        Off (the default), the TUN instances carry no Clash API for groups and a failover group
+        works as sing-box's own `urltest` there. On a `proxy.tun.only` host this is what gives
+        the TUN true failover; nothing changes for accounts that leave it off.
+
+        Only failover groups (and `proxy.selection = "failover"`) are watched. Requires the
+        sing-box or hybrid backend.
+      '';
+    };
   };
 }

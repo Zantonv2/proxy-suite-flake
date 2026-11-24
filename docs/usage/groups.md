@@ -148,6 +148,52 @@ Groups added at runtime can be changed and removed there; declared ones change i
 the TUI and the GUI, the Outbounds tab shows the same tree: `space` folds a group, `p` on a
 member pins it inside its group, `g` adds a group, and `+` and `-` move a top-level entry.
 
+<!-- watchTun: begin (opt-in failover inside the TUN) -->
+## Opt-in: failover inside the TUN
+
+By default the TUN instances keep sing-box's own `urltest`; nothing below applies unless you
+ask for it. With `proxy.tun.watchGroups = true`, a failover group keeps its failover
+semantics inside the TUN too, as it already does for the local SOCKS/HTTP listener:
+
+```nix
+services.proxy-suite.proxy = {
+  enable = true;
+  tun = {
+    enable = true;
+    watchGroups = true; # the TUN instances get a Clash API and a watcher of their own
+  };
+  outbounds = [ { tag = "de-vps"; url = "http://proxy.example.com:8080"; } ];
+  groups.eu.outbounds = [ "de-vps" ];
+};
+```
+
+What changes:
+
+- Each TUN backend that has a failover group gets a loopback Clash API of its own:
+  `127.0.0.1:19181` for the global TUN, `127.0.0.1:19180` for the per-app TUN. Its secret is
+  drawn per start, written mode `0600` and readable by root alone; it is not in
+  `config.json`, so it does not reach the secrets scope.
+- A watcher unit per instance (`proxy-suite-outbound-groups-tun`,
+  `proxy-suite-outbound-groups-per-app-tun`) binds to that backend alone and does the same
+  work as `proxy-suite-outbound-groups` for the listener: tests each failover group on its
+  `interval`, moves it off a member after two misses, defers a failback while the group
+  still carries connections, and honours the WARP and AmneziaWG watchdogs' hints and
+  no-IPv4 verdicts.
+- `proxy.selection = "failover"` is watched there too. Runtime failover groups are watched
+  only when at least one declared failover group (or `failover` selection) turned the
+  instance's API on at build time.
+
+Trade-offs: an extra loopback listener per TUN instance, reachable by local users only
+through a secret that root alone reads; the watcher cuts the connections still open on a
+member it moves off, exactly as the listener's watcher does. A host that leaves the option
+off gets none of it and behaves as before.
+
+On a `proxy.tun.only` host there is no local listener and no listener watcher; the TUN
+watcher binds to `proxy-suite-tun.service` instead, so failover still works with the TUN as
+the only backend.
+
+<!-- watchTun: end -->
+
 ## See also
 
 - [`proxy.groups`](../options/proxy.md#services-proxy-suite-proxy-groups)

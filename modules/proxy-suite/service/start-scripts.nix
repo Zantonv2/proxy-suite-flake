@@ -19,6 +19,8 @@ let
     zapret2DirectSync
     zapret2DirectIpv4Only
     zapret2ProxyFallback
+    globalTunGroupsWatch
+    perAppTunGroupsWatch
     jq
     singBox
     xray
@@ -189,7 +191,10 @@ let
       xraySidecarPort ? xraySidecarPorts.socks,
       xrayDnsBridgePort ? xrayDnsBridgePorts.socks,
       enableAutoProxy ? false,
+      # Whether proxy-suite-outbound-groups drives this instance's failover groups. The local
+      # listener always does (enableOutboundTest); a TUN instance only with proxy.tun.watchGroups.
       enableOutboundTest ? false,
+      watchGroups ? enableOutboundTest,
       enableZapretCutoff ? false,
       enableZapretDirect ? false,
       enableZapretProxy ? false,
@@ -232,8 +237,9 @@ let
 
       ${routeModeCaseBlock}
 
-      # Only this instance's Clash API is what proxy-suite-outbound-groups drives.
-      GROUPS_WATCHED=${if enableOutboundTest then "true" else "false"}
+      # Only this instance's Clash API is what proxy-suite-outbound-groups drives. Without one
+      # (the TUN default), a failover group falls back to sing-box's own urltest.
+      GROUPS_WATCHED=${if watchGroups then "true" else "false"}
       ${mkOutboundScript routingMark}
       ${lib.optionalString hybridEnabled "_proxy_suite_write_xray_sidecar_config"}
 
@@ -672,6 +678,7 @@ let
     enableZapretCutoff = zapretCutoffProxyFallback && !pureXrayEnabled;
     enableZapretDirect = zapret2DirectSync && !pureXrayEnabled;
     enableZapretProxy = zapret2ProxyFallback && !pureXrayEnabled;
+    watchGroups = globalTunGroupsWatch;
   };
 
   startPerAppTun = mkStartScript {
@@ -686,6 +693,7 @@ let
     enableZapretCutoff = zapretCutoffProxyFallback && !pureXrayEnabled;
     enableZapretDirect = zapret2DirectSync && !pureXrayEnabled;
     enableZapretProxy = zapret2ProxyFallback && !pureXrayEnabled;
+    watchGroups = perAppTunGroupsWatch;
   };
 in
 {
