@@ -32,6 +32,13 @@ an AmneziaWG profile running as a global VPN counts as one too.
 Your [routing rules](./routing.md) still apply in both modes. Sites that the rules send
 direct skip the proxy.
 
+On the hybrid backend, TUN (global and per-app) and TProxy no longer blackhole at start: the
+XRay sidecar resolves its outbounds' own server names through sing-box, and those lookups
+are now answered by the direct resolver (`local`) instead of the tunnel, which could only be
+reached through those same servers. As on pure XRay, this means the server hostnames are
+visible to the direct resolver; the names of the sites you visit are not, since they still
+follow your DNS rules.
+
 ## TUN only, with no local proxy
 
 By default every mode also runs `proxy-suite-socks`, the local SOCKS5/HTTP listener at
