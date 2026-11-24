@@ -43,5 +43,6 @@ let
 in
 {
   runtime = xrayChecks.runtime;
+  hybridBackend = hybridChecks.dnsRulesRuntime;
   assertions = hybridChecks.assertions ++ xrayChecks.assertions;
 }
