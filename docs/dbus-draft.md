@@ -169,6 +169,7 @@ first element of `proxy-ctl status --tab outbounds`; `summary` is the second.
       "current": false,
       "source": "group: failover",
       "notes": "pinned home-1",
+      "now": "home-1",
       "reputation": "-",
       "runtime": false,
       "disabled": false
@@ -192,7 +193,8 @@ groups, the pin, the test URL. `tun` and `perAppTun` are `null` when the file is
 it uses the same glyphs as `proxy_model.outbound_rows()`: `★` pinned, `▸` selected
 (current), `✕` disabled, empty otherwise. `pinned` and `current` are the matching
 booleans; `disabled` already existed. The glyphs are display values whose meaning is
-fixed, so a front end that wants machine data reads the booleans.
+fixed, so a front end that wants machine data reads the booleans. `now` on a group row is
+the group's selected member tag, empty when the backend cannot tell.
 
 ### `Test(tags: as) -> s`
 

@@ -452,24 +452,26 @@ def outbound_rows(_):
             source = "runtime" if t in runtime else ctl._s(sources.get(t) or "-")
             notes = [f"via {ctl._s(detours[t])}"] if t in detours else []
         notes += ["disabled"] if t in disabled else ["down"] if t in down else ["never picked"] if not parent and t in excluded else []
-        rows.append(
-            {
-                "key": key,
-                "ancestors": ["/".join(path[: i + 1]) for i in range(len(path))],
-                "depth": depth,
-                "parent": parent,
-                "group": group is not None,
-                "mark": "★" if t == chosen else "▸" if t == live else "✕" if t in disabled else "",
-                "tag": t,
-                "name": "  " * depth + t,
-                "reputation": "-" if group is not None else reputation.get(t, "-"),
-                "source": source,
-                "notes": ", ".join(notes),
-                "runtime": t in runtime or bool(group and group.get("runtime")),
-                "parent_runtime": bool(parent and (groups.get(parent) or {}).get("runtime")),
-                "disabled": t in disabled,
-            }
-        )
+        row = {
+            "key": key,
+            "ancestors": ["/".join(path[: i + 1]) for i in range(len(path))],
+            "depth": depth,
+            "parent": parent,
+            "group": group is not None,
+            "mark": "★" if t == chosen else "▸" if t == live else "✕" if t in disabled else "",
+            "tag": t,
+            "name": "  " * depth + t,
+            "reputation": "-" if group is not None else reputation.get(t, "-"),
+            "source": source,
+            "notes": ", ".join(notes),
+            "runtime": t in runtime or bool(group and group.get("runtime")),
+            "parent_runtime": bool(parent and (groups.get(parent) or {}).get("runtime")),
+            "disabled": t in disabled,
+        }
+        # The member tag a group is using now, for front ends that show it as data.
+        if group is not None:
+            row["now"] = ctl._s(nows.get(t) or "")
+        rows.append(row)
         path = [*path, t]
     return rows
 
