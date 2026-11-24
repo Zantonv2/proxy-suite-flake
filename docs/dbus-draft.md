@@ -121,18 +121,27 @@ schema and the time.
     "tproxy": { "available": true, "active": false },
     "tun": { "available": true, "active": false },
     "killswitch": { "available": true, "active": false },
-    "zapret": { "available": true, "active": true, "learned": 12 },
+    "zapret": { "available": true, "active": true, "learned": 12, "learnedText": "12 learned" },
     "awg": { "available": false, "profiles": [], "active": "" },
     "route_mode": { "available": true, "current": "blacklist", "default": "blacklist" },
     "subscription_update": { "available": true, "state": "inactive" },
     "units": { "proxy-suite-socks.service": "active" },
     "failed": [],
     "overall": { "base": "active", "badge": "", "label": "Proxy + zapret" },
-    "outbound": "home",
+    "outbound": "home (pinned)",
+    "pinnedTag": "home",
+    "currentTag": "home-1",
+    "currentGroup": "home",
     "autoproxy": "42 routed, 0 queued"
   }
 }
 ```
+
+`outbound` is the legacy display sentence, kept for existing consumers. `pinnedTag` is the
+top-level pin (empty when none), `currentTag` is what the backend dials now, and
+`currentGroup` is the group holding `currentTag` (the group itself when that is what the
+backend selected; empty when Clash cannot say). `zapret.learned` is an integer;
+`zapret.learnedText` keeps the display string for front ends that show one.
 
 The shape of `status` is owned by `proxy_ctl._status_snapshot()`; this API promises not to
 rename its keys. If it ever has to, the D-Bus schema version moves with it.
@@ -155,7 +164,9 @@ first element of `proxy-ctl status --tab outbounds`; `summary` is the second.
       "depth": 0,
       "parent": "",
       "group": true,
-      "mark": "*",
+      "mark": "★",
+      "pinned": true,
+      "current": false,
       "source": "group: failover",
       "notes": "pinned home-1",
       "reputation": "-",
@@ -176,6 +187,12 @@ first element of `proxy-ctl status --tab outbounds`; `summary` is the second.
 (the CLI still reads the socks inventory; this API reads the TUN one), and `none` when
 neither inventory exists. Inventory objects carry no credentials: tags, sources, detours,
 groups, the pin, the test URL. `tun` and `perAppTun` are `null` when the file is absent.
+
+`mark` is kept, not removed: the daemon recomputes it from the inventory and Status, and
+it uses the same glyphs as `proxy_model.outbound_rows()`: `★` pinned, `▸` selected
+(current), `✕` disabled, empty otherwise. `pinned` and `current` are the matching
+booleans; `disabled` already existed. The glyphs are display values whose meaning is
+fixed, so a front end that wants machine data reads the booleans.
 
 ### `Test(tags: as) -> s`
 
@@ -237,7 +254,12 @@ switched. The next `PropertiesChanged` carries the new `StatusJson`/`OutboundsJs
 ### `SetMode(mode: s)`
 
 `default`, `whitelist`, `blacklist`, `all-proxy` or `all-bypass`, as `proxy-ctl proxy
-mode`. `default` removes the runtime override and returns to the Nix-configured default.
+mode`. The route-mode writer stores every value it is given, `default` included, in
+`/run/proxy-suite/route-mode`; the start script and proxy-ctl treat `default` as "no
+override" and fall back to the Nix-configured default. (A call that is already effective is
+idempotent and may not rewrite the file.) That file has exactly one writer, the
+`proxy-suite-route-mode@` unit (`setRouteModeScript`); no other unit declares the
+`proxy-suite` runtime directory.
 
 ### `SetTun(enabled: b)`
 
@@ -253,10 +275,38 @@ restarting anything.
 
 | Name | When |
 |---|---|
-| `org.freedesktop.DBus.Error.InvalidArgs` | unknown mode, empty tag where one is required, tag grammar |
-| `org.freedesktop.DBus.Error.AccessDenied` | caller lacks the scope or is in no userControl group |
-| `io.github.FUFSoB.ProxySuite.Error.Failed` | systemd or the backend refused the action; message says which |
-| `io.github.FUFSoB.ProxySuite.Error.Unavailable` | the daemon is up but the proxy is not enabled/running |
+| `org.freedesktop.DBus.Error.InvalidArgs` | malformed signature, unknown/ambiguous tag or group, unknown mode, slash forms, wrong group membership |
+| `org.freedesktop.DBus.Error.Unavailable` | the target unit or feature is not configured (no `proxy-suite-route-mode@<mode>` unit, no systemd/supervisor, no proxy-ctl) |
+| `org.freedesktop.DBus.Error.AccessDenied` | the caller lacks the scope or is in no userControl group |
+| `org.freedesktop.DBus.Error.Failed` | a genuine unexpected failure in systemd or the backend; the body says which command failed |
+
+The error body is the human-readable detail; clients select the behaviour from the name,
+never from the message text.
+
+### Write timeout and the pending state
+
+A state change may wait for a slow TUN stop. The daemon gives each `systemctl` write a
+15 s budget (instead of the old default that could outlast a client's shorter busctl
+timeout); clients should allow about 15 s for `Pin` and the `Set*` methods, and may poll
+`Status` after a timeout rather than retrying blindly.
+
+After a successful write the daemon does one short confirmation read. If that read has
+not caught up, the call still **succeeds**: the write was accepted, so it is not reported
+as `Failed`. Instead the `Status` envelope carries:
+
+```json
+"pending": {
+  "method": "SetTun",
+  "state": "applied-not-visible",
+  "since": "2026-11-23T10:00:03Z",
+  "detail": "the write was accepted, but proxy-suite-tun.service does not read back yet",
+  "checks": [{ "unit": "proxy-suite-tun.service", "enabled": true }]
+}
+```
+
+The object disappears on the next refresh that sees the expected state. A client can show
+"applied, waiting" instead of a false failure. `SetMode` checks the route-mode file
+instead of a unit, so its `checks` entry is `{"mode": "blacklist"}`.
 
 ## Signals
 
@@ -466,9 +516,13 @@ The tests are a Nix check:
 nix build .#checks.x86_64-linux.proxy-suite-dbus
 ```
 
-They cover the model, the `Pin(tag, group)` mapping and the degraded `Test` path, and
-start the real daemon on a private `dbus-run-session` bus where `Status`, `Outbounds`,
-`Test`, `Pin` and `SetTun` are called over D-Bus with a fake proxy-ctl/systemctl.
+They cover the model, the `Pin(tag, group)` mapping, the degraded `Test` path, the typed
+D-Bus errors, the structured Status fields, the populated row marks, the integer learned
+count, and the write-confirmation pending state. The live part starts the real daemon on a
+private `dbus-run-session` bus where `Status`, `Outbounds`, `Test`, `Pin`, `SetMode`,
+`SetTun`, `SetProxy` and `SetZapret` are called over D-Bus with a fake
+proxy-ctl/systemctl. `nix build .#checks.x86_64-linux.route-mode-roundtrip` exercises the
+route-mode writer's `default` plus four explicit modes against a temp state file.
 
 ## Resolved decisions and deferred items
 

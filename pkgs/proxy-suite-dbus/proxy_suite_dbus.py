@@ -65,10 +65,24 @@ INVENTORY_KEYS = (
 )
 INVENTORY_NAMES = ("proxy-suite-socks", "proxy-suite-tun", "proxy-suite-per-app-tun")
 
+# The org.freedesktop.DBus namespace, so every client already knows how to tell a bad
+# argument from a permission refusal or an unconfigured target. The human-readable detail
+# stays in the error body; a client must not have to match it.
 ERROR_INVALID_ARGS = "org.freedesktop.DBus.Error.InvalidArgs"
 ERROR_ACCESS_DENIED = "org.freedesktop.DBus.Error.AccessDenied"
-ERROR_FAILED = f"{INTERFACE}.Error.Failed"
-ERROR_UNAVAILABLE = f"{INTERFACE}.Error.Unavailable"
+ERROR_FAILED = "org.freedesktop.DBus.Error.Failed"
+ERROR_UNAVAILABLE = "org.freedesktop.DBus.Error.Unavailable"
+
+# A state-changing systemctl call may wait for a slow TUN stop. Fifteen seconds is the
+# write budget the client should allow too (docs/dbus-draft.md, "Write timeout").
+WRITE_TIMEOUT = 15.0
+# One confirmation read after a successful write, short enough not to compound the wait.
+CONFIRM_TIMEOUT = 3.0
+
+# The marks proxy_model.outbound_rows() gives the front ends: pinned, selected, disabled.
+MARK_PINNED = "★"
+MARK_CURRENT = "▸"
+MARK_DISABLED = "✕"
 
 # dbus-next reads D-Bus signatures from the annotations. Constants keep both the
 # decorator and ruff happy: the annotation is the signature string, not a Python type.
@@ -301,13 +315,15 @@ def run_systemctl(config: Config, args: list[str], timeout: float = 60.0) -> tup
     return _run_status(_manager_argv(config, args), timeout=timeout)
 
 
-def unit_exists(config: Config, unit: str) -> bool:
-    code, out, _ = run_systemctl(config, ["show", "--property=LoadState", "--value", unit])
+def unit_exists(config: Config, unit: str, timeout: float = WRITE_TIMEOUT) -> bool:
+    code, out, _ = run_systemctl(
+        config, ["show", "--property=LoadState", "--value", unit], timeout=timeout
+    )
     return code == 0 and out.strip() not in ("", "not-found")
 
 
-def unit_active(config: Config, unit: str) -> bool:
-    code, _, _ = run_systemctl(config, ["is-active", "--quiet", unit], timeout=15)
+def unit_active(config: Config, unit: str, timeout: float = WRITE_TIMEOUT) -> bool:
+    code, _, _ = run_systemctl(config, ["is-active", "--quiet", unit], timeout=timeout)
     return code == 0
 
 
@@ -415,6 +431,84 @@ def sanitize_inventory(value: Any) -> dict[str, Any] | None:
 # --- payloads ----------------------------------------------------------------
 
 
+def mark_rows(
+    rows: list[dict[str, Any]], inventory: dict[str, Any], status: Any
+) -> list[dict[str, Any]]:
+    """Fill each row's mark and pinned/current booleans from the inventory and Status.
+
+    proxy-ctl already marks the rows it produces, but a fallback row set, an older
+    proxy-ctl or a Clash API that cannot answer left `mark` empty. The D-Bus payload is
+    the contract, so the daemon recomputes the three states proxy_model defines:
+    ★ pinned, ▸ selected (current) and ✕ disabled.
+    """
+    if not isinstance(rows, list):
+        return rows
+    groups = inventory.get("groups") or {}
+    disabled = set(inventory.get("disabled") or [])
+    pinned = status.get("pinnedTag") if isinstance(status, dict) else ""
+    current = status.get("currentTag") if isinstance(status, dict) else ""
+    pinned = pinned if isinstance(pinned, str) else ""
+    current = current if isinstance(current, str) else ""
+    if not pinned:
+        pinned = str(inventory.get("pinned") or "")
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        tag = row.get("tag")
+        parent = row.get("parent") or ""
+        group = groups.get(parent) if parent else None
+        # A member is pinned by its group; a top-level row by the top-level pin. A
+        # top-level pin that names a member is the CLI's old spelling, and is not a
+        # group pin: the group's own `pinned` is authoritative inside a group.
+        if parent:
+            pinned_here = isinstance(group, dict) and tag == str(group.get("pinned") or "")
+        else:
+            pinned_here = bool(pinned) and tag == pinned
+        current_here = bool(current) and tag == current
+        disabled_here = tag in disabled or row.get("disabled") is True
+        row["pinned"] = bool(pinned_here)
+        row["current"] = bool(current_here)
+        row["disabled"] = bool(disabled_here)
+        if pinned_here:
+            row["mark"] = MARK_PINNED
+        elif current_here:
+            row["mark"] = MARK_CURRENT
+        elif disabled_here:
+            row["mark"] = MARK_DISABLED
+        else:
+            row["mark"] = ""
+    return rows
+
+
+def structured_status(status: Any) -> Any:
+    """Keep the Status JSON's machine fields typed, whatever proxy-ctl version answered.
+
+    `outbound` remains the human display sentence. pinnedTag/currentTag/currentGroup are
+    the raw fields; zapret.learned is an integer, and learnedText keeps the display form.
+    """
+    if not isinstance(status, dict):
+        return status
+    for key in ("pinnedTag", "currentTag", "currentGroup"):
+        value = status.get(key)
+        status[key] = value if isinstance(value, str) else ""
+    zapret = status.get("zapret")
+    if isinstance(zapret, dict):
+        learned = zapret.get("learned")
+        if isinstance(learned, bool):
+            learned = int(learned)
+        elif isinstance(learned, str):
+            try:
+                learned = int(learned.strip())
+            except ValueError:
+                learned = 0
+        elif not isinstance(learned, int):
+            learned = 0
+        zapret["learned"] = learned
+        if not isinstance(zapret.get("learnedText"), str):
+            zapret["learnedText"] = str(learned) + " learned" if learned else ""
+    return status
+
+
 def fallback_rows(inventory: dict[str, Any]) -> list[dict[str, Any]]:
     """Minimal Outbounds rows from an inventory when proxy-ctl cannot answer."""
     groups = inventory.get("groups") or {}
@@ -431,6 +525,7 @@ def fallback_rows(inventory: dict[str, Any]) -> list[dict[str, Any]]:
         else:
             chosen = pinned if not parent else ""
             source = str(sources.get(tag) or "-")
+        pinned_here = tag == chosen if parent else bool(pinned) and tag == pinned
         rows.append(
             {
                 "key": "/".join([*path, tag]),
@@ -439,7 +534,13 @@ def fallback_rows(inventory: dict[str, Any]) -> list[dict[str, Any]]:
                 "depth": depth,
                 "parent": parent,
                 "group": isinstance(group, dict),
-                "mark": "*" if tag == chosen else "x" if tag in disabled else "",
+                "mark": (
+                    MARK_PINNED
+                    if pinned_here
+                    else MARK_DISABLED if tag in disabled else ""
+                ),
+                "pinned": bool(pinned_here),
+                "current": False,
                 "source": source,
                 "notes": "disabled" if tag in disabled else "",
                 "reputation": "-",
@@ -464,7 +565,7 @@ def build_status(config: Config) -> dict[str, Any]:
     status: Any = None
     if out:
         try:
-            status = decode_json(out)
+            status = structured_status(decode_json(out))
         except ValueError:
             error = error or "proxy-ctl status --json returned invalid JSON"
     elif error is None:
@@ -537,6 +638,8 @@ def build_outbounds(config: Config, status: Any = None) -> dict[str, Any]:
     if not rows and chosen is not None:
         rows = fallback_rows(chosen)
         summary = summary or ("TUN inventory (no socks backend)" if backend == "tun" else "")
+    if chosen is not None:
+        rows = mark_rows(rows, chosen, status)
 
     payload: dict[str, Any] = {
         "schemaVersion": config.schema_version,
@@ -668,30 +771,96 @@ def pin_argv(tag: str, group: str) -> list[str]:
     return ["proxy", "pin", tag, "--in", group]
 
 
+def validate_pin(config: Config, tag: str, group: str) -> None:
+    """Unknown groups and members are the caller's mistake, not a backend failure.
+
+    The inventory is the same one the pin script checks; when it is absent (no socks
+    backend has run yet) the script stays authoritative and its error is a Failed.
+    """
+    if "/" in tag or "/" in group:
+        return  # pin_argv rejects the grammar with InvalidArgs.
+    inventory = read_inventory(config, "proxy-suite-socks")
+    if inventory is None:
+        return
+    groups = inventory.get("groups") or {}
+    tags = set(inventory.get("tags") or []) | set(inventory.get("top") or [])
+    if group:
+        if group not in groups:
+            raise InvalidArgs(f"unknown group '{group}'")
+        if tag and tag not in (groups[group].get("members") or []):
+            raise InvalidArgs(f"'{tag}' is not a member of group '{group}'")
+    elif tag and tag not in tags and tag not in groups:
+        raise InvalidArgs(f"unknown outbound '{tag}'")
+
+
 def pin_sync(config: Config, tag: str, group: str) -> None:
+    validate_pin(config, tag, group)
     argv = pin_argv(tag, group)
-    _out, error = run_proxy_ctl(config, argv)
+    _out, error = run_proxy_ctl(config, argv, timeout=WRITE_TIMEOUT)
     if error is not None:
-        if "not available" in error:
+        lowered = error.lower()
+        if "not available" in lowered:
             raise Unavailable(error)
+        # A race with a restart, or an older inventory: keep the typed answer the
+        # caller would have got from validate_pin.
+        if any(word in lowered for word in ("unknown group", "not in group", "unknown outbound")):
+            raise InvalidArgs(error)
         raise Failed(error)
 
 
-def _set_unit_sync(config: Config, unit: str, enabled: bool) -> None:
+def _set_unit_sync(config: Config, unit: str, enabled: bool) -> bool:
+    """Write the unit state; True when systemctl was actually called."""
     if enabled:
         if unit_active(config, unit):
-            return
+            return False
         if not unit_exists(config, unit):
             raise Unavailable(f"{unit} is not enabled in this configuration")
-        code, _, err = run_systemctl(config, ["start", unit])
+        code, _, err = run_systemctl(config, ["start", unit], timeout=WRITE_TIMEOUT)
         if code != 0:
             raise Failed(err.strip() or f"systemctl start {unit} failed")
-    else:
-        if not unit_active(config, unit):
-            return
-        code, _, err = run_systemctl(config, ["stop", unit])
-        if code != 0:
-            raise Failed(err.strip() or f"systemctl stop {unit} failed")
+        return True
+    if not unit_active(config, unit):
+        return False
+    code, _, err = run_systemctl(config, ["stop", unit], timeout=WRITE_TIMEOUT)
+    if code != 0:
+        raise Failed(err.strip() or f"systemctl stop {unit} failed")
+    return True
+
+
+def _checks_visible(config: Config, checks: list[dict[str, Any]]) -> bool:
+    """The one short confirmation read after a successful write."""
+    for check in checks:
+        if "mode" in check:
+            if read_route_mode(config) != check["mode"]:
+                return False
+        elif unit_active(config, str(check["unit"]), timeout=CONFIRM_TIMEOUT) != bool(
+            check.get("enabled")
+        ):
+            return False
+    return True
+
+
+def _pending(
+    config: Config, method: str, checks: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """None when every write is visible; the applied-not-visible state otherwise.
+
+    A successful write that the next read has not caught up with is not a failure: the
+    unit did accept it. Status carries this object until a later refresh sees the
+    expected state, so a client can say "applied, waiting" and stop polling.
+    """
+    if not checks or _checks_visible(config, checks):
+        return None
+    names = ", ".join(
+        str(check["mode"]) if "mode" in check else str(check["unit"]) for check in checks
+    )
+    return {
+        "method": method,
+        "state": "applied-not-visible",
+        "since": now(),
+        "detail": f"the write was accepted, but {names} does not read back yet",
+        "checks": checks,
+    }
 
 
 def _lift_killswitch(config: Config) -> None:
@@ -711,54 +880,66 @@ def _lift_killswitch(config: Config) -> None:
             "--no-legend",
             "proxy-suite-awg@*",
         ],
+        timeout=WRITE_TIMEOUT,
     )
     if code == 0 and any(line.strip().startswith("proxy-suite-awg@") for line in out.splitlines()):
         return
-    code, _, err = run_systemctl(config, ["stop", unit])
+    code, _, err = run_systemctl(config, ["stop", unit], timeout=WRITE_TIMEOUT)
     if code != 0:
         raise Failed(err.strip() or f"systemctl stop {unit} failed")
 
 
-def set_tun_sync(config: Config, enabled: bool) -> None:
+def set_tun_sync(config: Config, enabled: bool) -> dict[str, Any] | None:
     unit = "proxy-suite-tun.service"
-    _set_unit_sync(config, unit, enabled)
+    wrote = _set_unit_sync(config, unit, enabled)
     if not enabled:
         _lift_killswitch(config)
+    return _pending(config, "SetTun", [{"unit": unit, "enabled": enabled}] if wrote else [])
 
 
-def set_proxy_sync(config: Config, enabled: bool) -> None:
+def set_proxy_sync(config: Config, enabled: bool) -> dict[str, Any] | None:
     socks = "proxy-suite-socks.service"
+    checks: list[dict[str, Any]] = []
     if enabled:
-        _set_unit_sync(config, socks, True)
-        return
+        if _set_unit_sync(config, socks, True):
+            checks.append({"unit": socks, "enabled": True})
+        return _pending(config, "SetProxy", checks)
     tunnels = ("proxy-suite-tproxy.service", "proxy-suite-tun.service")
     active_tunnels = [unit for unit in tunnels if unit_active(config, unit)]
     socks_active = unit_active(config, socks)
     if not active_tunnels and not socks_active:
-        return
+        return None
     for unit in active_tunnels:
-        _set_unit_sync(config, unit, False)
+        if _set_unit_sync(config, unit, False):
+            checks.append({"unit": unit, "enabled": False})
     _lift_killswitch(config)
-    if socks_active:
-        _set_unit_sync(config, socks, False)
+    if socks_active and _set_unit_sync(config, socks, False):
+        checks.append({"unit": socks, "enabled": False})
+    return _pending(config, "SetProxy", checks)
 
 
-def set_zapret_sync(config: Config, enabled: bool) -> None:
-    _set_unit_sync(config, "proxy-suite-zapret.service", enabled)
+def set_zapret_sync(config: Config, enabled: bool) -> dict[str, Any] | None:
+    unit = "proxy-suite-zapret.service"
+    wrote = _set_unit_sync(config, unit, enabled)
+    return _pending(config, "SetZapret", [{"unit": unit, "enabled": enabled}] if wrote else [])
 
 
-def set_mode_sync(config: Config, mode: str) -> None:
+def set_mode_sync(config: Config, mode: str) -> dict[str, Any] | None:
     if mode not in MODES:
         raise InvalidArgs("SetMode: expected one of " + ", ".join(MODES))
     current = read_route_mode(config) or "default"
     if current == mode:
-        return
+        return None
     unit = f"proxy-suite-route-mode@{mode}.service"
     if not unit_exists(config, unit):
         raise Unavailable(f"{unit} is not enabled in this configuration")
-    code, _, err = run_systemctl(config, ["start", unit])
+    code, _, err = run_systemctl(config, ["start", unit], timeout=WRITE_TIMEOUT)
     if code != 0:
         raise Failed(err.strip() or f"systemctl start {unit} failed")
+    # The route-mode script writes the file itself; read it back once.
+    if read_route_mode(config) != mode:
+        return _pending(config, "SetMode", [{"mode": mode}])
+    return None
 
 
 # --- authorization -----------------------------------------------------------
@@ -907,6 +1088,9 @@ class Server:
         self._pending_changed: dict[str, Any] = {}
         self._pending_invalidated: list[str] = []
         self._uid_cache: dict[str, int] = {}
+        # A successful write whose confirmation read disagreed; announced in Status
+        # until a later refresh sees it (see _pending in the actions section).
+        self.pending: dict[str, Any] | None = None
 
     def attach(self, interface: ProxySuiteInterface, bus: MessageBus, dbus: Any) -> None:
         self.interface = interface
@@ -915,6 +1099,11 @@ class Server:
 
     def refresh(self) -> None:
         status = build_status(self.cfg)
+        if self.pending is not None:
+            if _checks_visible(self.cfg, self.pending.get("checks") or []):
+                self.pending = None
+            else:
+                status["pending"] = self.pending
         outbounds = build_outbounds(self.cfg, status.get("status"))
         capabilities = build_capabilities(self.cfg)
 
@@ -1009,22 +1198,31 @@ class Server:
             elif msg.member == "Pin":
                 tag, group = msg.body
                 await asyncio.to_thread(pin_sync, self.cfg, tag, group)
+                self.pending = None
                 self.refresh()
                 self._reply(msg)
             elif msg.member == "SetMode":
-                await asyncio.to_thread(set_mode_sync, self.cfg, msg.body[0])
+                self.pending = await asyncio.to_thread(
+                    set_mode_sync, self.cfg, msg.body[0]
+                )
                 self.refresh()
                 self._reply(msg)
             elif msg.member == "SetTun":
-                await asyncio.to_thread(set_tun_sync, self.cfg, bool(msg.body[0]))
+                self.pending = await asyncio.to_thread(
+                    set_tun_sync, self.cfg, bool(msg.body[0])
+                )
                 self.refresh()
                 self._reply(msg)
             elif msg.member == "SetProxy":
-                await asyncio.to_thread(set_proxy_sync, self.cfg, bool(msg.body[0]))
+                self.pending = await asyncio.to_thread(
+                    set_proxy_sync, self.cfg, bool(msg.body[0])
+                )
                 self.refresh()
                 self._reply(msg)
             elif msg.member == "SetZapret":
-                await asyncio.to_thread(set_zapret_sync, self.cfg, bool(msg.body[0]))
+                self.pending = await asyncio.to_thread(
+                    set_zapret_sync, self.cfg, bool(msg.body[0])
+                )
                 self.refresh()
                 self._reply(msg)
         except InvalidArgs as exc:

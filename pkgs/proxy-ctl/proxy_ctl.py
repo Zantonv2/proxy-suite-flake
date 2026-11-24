@@ -1458,12 +1458,34 @@ def _status_tab(tab_id=""):
     print(json.dumps(model.load_tab(tab, model._read_states())))
 
 
+# --- dbus-api: raw outbound fields (keep this hunk small) ---------------------
+def _active_group(inventory, current):
+    """The group the backend is using now, or "" when Clash cannot tell."""
+    if not current:
+        return ""
+    if current in (inventory.get("groups") or {}):
+        return current
+    return next(
+        (parent for _depth, tag, parent in _outbound_tree(inventory) if tag == current and parent),
+        "",
+    )
+# --- end dbus-api ------------------------------------------------------------
+
+
 def _status_json():
     snapshot = _status_snapshot()
+    inventory = _outbound_inventory()
+    current = _outbound_current() if snapshot["proxy"]["active"] else ""
     if snapshot["proxy"]["active"]:
-        snapshot["outbound"] = _status_outbound() or ""
+        snapshot["outbound"] = _status_outbound(inventory, current) or ""
+    # dbus-api: machine-readable outbound fields; `outbound` stays the display sentence.
+    snapshot["pinnedTag"] = _s(inventory.get("pinned") or "")
+    snapshot["currentTag"] = current
+    snapshot["currentGroup"] = _active_group(inventory, current)
     snapshot["autoproxy"] = _status_autoproxy()
-    snapshot["zapret"]["learned"] = _status_zapret()
+    learned = _status_zapret()
+    snapshot["zapret"]["learned"] = int(learned) if learned else 0
+    snapshot["zapret"]["learnedText"] = f"{learned} learned" if learned else ""
     print(json.dumps(snapshot, indent=2))
 
 
@@ -1482,11 +1504,11 @@ def _svc_status(unit):
         _status_row(unit, svc_state(unit))
 
 
-def _status_outbound():
+def _status_outbound(inventory=None, current=None):
     """The pin when there is one, otherwise whatever the backend is dialling, and the hop it chains through."""
-    inventory = _outbound_inventory()
+    inventory = _outbound_inventory() if inventory is None else inventory
     pinned = _s(inventory.get("pinned") or "")
-    tag = pinned or _outbound_current()
+    tag = pinned or (_outbound_current() if current is None else current)
     # ponytail: detours are keyed by the inventory's tags; a `now` named otherwise shows no hop.
     hop = (inventory.get("detours") or {}).get(tag) if tag else None
     text = f"{tag} via {_s(hop)}" if hop else tag

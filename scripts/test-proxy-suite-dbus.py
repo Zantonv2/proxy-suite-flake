@@ -82,7 +82,11 @@ class UnitTests(unittest.TestCase):
         with mock.patch.object(daemon, "run_proxy_ctl", return_value=(json.dumps(status), None)):
             payload = daemon.build_status(self.cfg)
         self.assertEqual(payload["schemaVersion"], 1)
-        self.assertEqual(payload["status"], status)
+        self.assertEqual(payload["status"]["proxy"], status["proxy"])
+        self.assertEqual(payload["status"]["units"], status["units"])
+        self.assertEqual(payload["status"]["pinnedTag"], "")
+        self.assertEqual(payload["status"]["currentTag"], "")
+        self.assertEqual(payload["status"]["currentGroup"], "")
         self.assertEqual(payload["source"]["command"], "proxy-ctl status --json")
         self.assertNotIn("error", payload)
 
@@ -103,7 +107,11 @@ class UnitTests(unittest.TestCase):
             )
         self.assertEqual(payload["schemaVersion"], 1)
         self.assertEqual(payload["backend"], "socks")
-        self.assertEqual(payload["rows"], rows)
+        # The daemon fills the marks and booleans the D-Bus contract promises.
+        self.assertEqual(
+            payload["rows"],
+            [{**rows[0], "mark": "", "pinned": False, "current": False, "disabled": False}],
+        )
         self.assertEqual(payload["summary"], "Selection: failover")
         self.assertEqual(payload["inventories"]["socks"]["url"], "https://www.gstatic.com/generate_204")
 
@@ -242,6 +250,118 @@ class UnitTests(unittest.TestCase):
         )
         self.assertIn("test-ping", daemon.build_capabilities(cfg))
 
+    def test_status_keeps_the_structured_fields_and_an_integer_learned(self):
+        # proxy-ctl may still hand learned back as a string: the D-Bus contract is int.
+        status = {
+            "proxy": {"available": True, "active": True},
+            "zapret": {"available": True, "active": True, "learned": "12"},
+            "outbound": "home-1 (pinned)",
+            "pinnedTag": "home-1",
+            "currentTag": "home-1",
+            "currentGroup": "home",
+        }
+        with mock.patch.object(daemon, "run_proxy_ctl", return_value=(json.dumps(status), None)):
+            payload = daemon.build_status(self.cfg)
+        inner = payload["status"]
+        self.assertEqual(inner["outbound"], "home-1 (pinned)")
+        self.assertEqual(inner["pinnedTag"], "home-1")
+        self.assertEqual(inner["currentTag"], "home-1")
+        self.assertEqual(inner["currentGroup"], "home")
+        self.assertIsInstance(inner["zapret"]["learned"], int)
+        self.assertEqual(inner["zapret"]["learned"], 12)
+        self.assertEqual(inner["zapret"]["learnedText"], "12 learned")
+
+    def test_outbounds_rows_carry_marks_and_booleans(self):
+        self.inventory("proxy-suite-socks", {
+            "tags": ["home", "home-1", "home-2", "off"],
+            "sources": {"home": "group", "home-1": "sub:main", "home-2": "sub:main"},
+            "pinned": "",
+            "selection": "failover",
+            "detours": {},
+            "excluded": [],
+            "disabled": ["off"],
+            "groups": {
+                "home": {
+                    "strategy": "failover",
+                    "members": ["home-1", "home-2"],
+                    "pinned": "home-1",
+                }
+            },
+            "top": ["home", "off"],
+            "priority": {},
+            "url": "https://www.gstatic.com/generate_204",
+        })
+        # proxy-ctl (or an old payload) left mark empty; the daemon owns the contract.
+        rows = [
+            {"key": "home", "tag": "home", "group": True, "parent": "", "mark": "", "disabled": False},
+            {"key": "home/home-1", "tag": "home-1", "group": False, "parent": "home", "mark": "", "disabled": False},
+            {"key": "home/home-2", "tag": "home-2", "group": False, "parent": "home", "mark": "", "disabled": False},
+            {"key": "off", "tag": "off", "group": False, "parent": "", "mark": "", "disabled": True},
+        ]
+        with mock.patch.object(
+            daemon, "run_proxy_ctl", return_value=(json.dumps([rows, ""]), None)
+        ):
+            payload = daemon.build_outbounds(
+                self.cfg, {"proxy": {"active": True}, "pinnedTag": "", "currentTag": "home-2"}
+            )
+        by_tag = {row["tag"]: row for row in payload["rows"]}
+        self.assertEqual(by_tag["home-1"]["mark"], "★")
+        self.assertTrue(by_tag["home-1"]["pinned"])
+        self.assertEqual(by_tag["home-2"]["mark"], "▸")
+        self.assertTrue(by_tag["home-2"]["current"])
+        self.assertEqual(by_tag["off"]["mark"], "✕")
+        self.assertTrue(by_tag["off"]["disabled"])
+        self.assertEqual(by_tag["home"]["mark"], "")
+        self.assertFalse(by_tag["home"]["pinned"])
+
+    def test_pin_rejects_unknown_group_member_and_tag_as_invalid_args(self):
+        self.inventory()
+        for tag, group in (("home-1", "nope"), ("nope", "home"), ("nope", "")):
+            with self.assertRaises(daemon.InvalidArgs):
+                daemon.pin_sync(self.cfg, tag, group)
+
+    def test_set_mode_rejects_an_unknown_mode_as_invalid_args(self):
+        with self.assertRaises(daemon.InvalidArgs):
+            daemon.set_mode_sync(self.cfg, "nope")
+
+    def test_set_mode_reports_an_unconfigured_unit_as_unavailable(self):
+        with mock.patch.object(daemon, "unit_exists", return_value=False):
+            with self.assertRaises(daemon.Unavailable):
+                daemon.set_mode_sync(self.cfg, "whitelist")
+
+    def test_the_error_names_are_in_the_standard_dbus_namespace(self):
+        self.assertEqual(daemon.ERROR_INVALID_ARGS, "org.freedesktop.DBus.Error.InvalidArgs")
+        self.assertEqual(daemon.ERROR_ACCESS_DENIED, "org.freedesktop.DBus.Error.AccessDenied")
+        self.assertEqual(daemon.ERROR_UNAVAILABLE, "org.freedesktop.DBus.Error.Unavailable")
+        self.assertEqual(daemon.ERROR_FAILED, "org.freedesktop.DBus.Error.Failed")
+
+    def test_a_state_change_uses_the_write_timeout(self):
+        with (
+            mock.patch.object(daemon, "unit_active", return_value=False),
+            mock.patch.object(daemon, "unit_exists", return_value=True),
+            mock.patch.object(daemon, "run_systemctl", return_value=(0, "", "")) as run,
+        ):
+            daemon._set_unit_sync(self.cfg, "proxy-suite-tun.service", True)
+        self.assertEqual(run.call_args.kwargs["timeout"], daemon.WRITE_TIMEOUT)
+
+    def test_set_tun_reports_applied_but_not_visible(self):
+        with (
+            mock.patch.object(daemon, "_set_unit_sync", return_value=True),
+            mock.patch.object(daemon, "unit_active", return_value=False),
+            mock.patch.object(daemon, "_lift_killswitch"),
+        ):
+            pending = daemon.set_tun_sync(self.cfg, True)
+        self.assertEqual(pending["state"], "applied-not-visible")
+        self.assertEqual(pending["method"], "SetTun")
+        self.assertEqual(pending["checks"], [{"unit": "proxy-suite-tun.service", "enabled": True}])
+
+    def test_set_tun_that_writes_nothing_has_no_pending_state(self):
+        with (
+            mock.patch.object(daemon, "_set_unit_sync", return_value=False),
+            mock.patch.object(daemon, "_lift_killswitch"),
+        ):
+            self.assertIsNone(daemon.set_tun_sync(self.cfg, False))
+
 
 FAKE_CTL = """#!/bin/sh
 set -eu
@@ -259,14 +379,23 @@ printf '%s\n' "$*" >> "$PROXY_SUITE_TEST_LOG"
 last=""
 for arg in "$@"; do last="$arg"; done
 case "$1" in
-  show) echo loaded ;;
+  show)
+    case " ${PROXY_SUITE_TEST_MISSING:-} " in
+      *" $last "*) echo not-found ;;
+      *) echo loaded ;;
+    esac
+    ;;
   is-active)
     [ -f "$PROXY_SUITE_TEST_STATE/$last.active" ] && exit 0
     exit 3
     ;;
   start)
+    case " ${PROXY_SUITE_TEST_FAIL_START:-} " in
+      *" $last "*) echo "start $last failed" >&2; exit 1 ;;
+    esac
     mkdir -p "$PROXY_SUITE_TEST_STATE"
-    touch "$PROXY_SUITE_TEST_STATE/$last.active"
+    # A real start would make the unit active; this one leaves it pending.
+    [ -f "$PROXY_SUITE_TEST_STATE/noop-start" ] || touch "$PROXY_SUITE_TEST_STATE/$last.active"
     ;;
   stop)
     rm -f "$PROXY_SUITE_TEST_STATE/$last.active"
@@ -280,6 +409,7 @@ esac
 async def smoke_assertions(name: str, object_path: str, log: Path, state: Path):
     from dbus_next import BusType
     from dbus_next.aio import MessageBus
+    from dbus_next.errors import DBusError
 
     bus = await MessageBus(bus_type=BusType.SESSION).connect()
     deadline = time.monotonic() + 15
@@ -302,26 +432,79 @@ async def smoke_assertions(name: str, object_path: str, log: Path, state: Path):
     status = json.loads(await iface.call_status())
     assert status["schemaVersion"] == 1, status
     assert status["status"]["proxy"]["active"] is True, status
+    assert status["status"]["pinnedTag"] == "home-1", status
+    assert status["status"]["currentTag"] == "home-1", status
+    assert status["status"]["currentGroup"] == "home", status
+    learned = status["status"]["zapret"]["learned"]
+    assert isinstance(learned, int) and learned == 12, status
+    assert status["status"]["zapret"]["learnedText"] == "12 learned", status
 
     outbounds = json.loads(await iface.call_outbounds())
     assert outbounds["backend"] == "socks", outbounds
     assert [row["tag"] for row in outbounds["rows"]] == ["home", "home-1"], outbounds
     assert outbounds["inventories"]["socks"]["pinned"] == "home-1", outbounds
+    rows = {row["tag"]: row for row in outbounds["rows"]}
+    assert rows["home-1"]["mark"] == "★", outbounds
+    assert rows["home-1"]["pinned"] is True, outbounds
+    assert rows["home"]["mark"] == "", outbounds
 
     test = json.loads(await iface.call_test(["home-1"]))
     assert test["degraded"] is False, test
     assert test["source"] == "tcp-ping", test
     assert test["results"]["home-1"]["pingMs"] is not None, test
 
+    async def expect_error(name, call):
+        try:
+            await call()
+        except DBusError as exc:
+            assert exc.type == name, (exc.type, exc.text)
+        else:
+            raise AssertionError(f"{name} was not raised")
+
+    await expect_error(
+        "org.freedesktop.DBus.Error.InvalidArgs", lambda: iface.call_set_mode("nope")
+    )
+    await expect_error(
+        "org.freedesktop.DBus.Error.InvalidArgs", lambda: iface.call_pin("home-1", "nope")
+    )
+    await expect_error(
+        "org.freedesktop.DBus.Error.InvalidArgs", lambda: iface.call_pin("nope", "")
+    )
+    await expect_error(
+        "org.freedesktop.DBus.Error.Unavailable",
+        lambda: iface.call_set_mode("whitelist"),
+    )
+    await expect_error(
+        "org.freedesktop.DBus.Error.Failed", lambda: iface.call_set_zapret(True)
+    )
+
     await iface.call_pin("home-1", "home")
     await iface.call_set_tun(True)
     await iface.call_set_tun(False)
+
+    # A write that systemctl accepted but the next read cannot see is pending, not Failed.
+    (state / "noop-start").write_text("")
+    await iface.call_set_tun(True)
+    pending = json.loads(await iface.call_status()).get("pending")
+    assert pending is not None, "the pending state is missing"
+    assert pending["method"] == "SetTun", pending
+    assert pending["state"] == "applied-not-visible", pending
+    (state / "noop-start").unlink()
+    await iface.call_set_tun(False)
+    assert "pending" not in json.loads(await iface.call_status()), "stale pending state"
+
     bus.disconnect()
 
     lines = log.read_text().splitlines()
     assert "proxy pin home-1 --in home" in lines, lines
     assert "start proxy-suite-tun.service" in lines, lines
     assert "stop proxy-suite-tun.service" in lines, lines
+    # The confirmation read comes after the write, not only before it.
+    starts = [i for i, line in enumerate(lines) if line == "start proxy-suite-tun.service"]
+    assert starts, lines
+    assert any(
+        "is-active --quiet proxy-suite-tun.service" in line for line in lines[starts[-1] + 1 :]
+    ), lines
     assert (state / "proxy-suite-tun.service.active").exists() is False
 
 
@@ -402,7 +585,7 @@ class SmokeTests(unittest.TestCase):
                     "detours": {},
                     "excluded": [],
                     "disabled": [],
-                    "groups": {"home": {"strategy": "failover", "members": ["home-1"], "pinned": ""}},
+                    "groups": {"home": {"strategy": "failover", "members": ["home-1"], "pinned": "home-1"}},
                     "top": ["home"],
                     "priority": {},
                     "url": "https://www.gstatic.com/generate_204",
@@ -411,15 +594,20 @@ class SmokeTests(unittest.TestCase):
             status = {
                 "proxy": {"available": True, "active": True},
                 "tun": {"available": True, "active": False},
+                "zapret": {"available": True, "active": False, "learned": "12"},
                 "units": {"proxy-suite-socks": "active"},
+                "outbound": "home-1 (pinned)",
+                "pinnedTag": "home-1",
+                "currentTag": "home-1",
+                "currentGroup": "home",
             }
             write(root / "status.json", status)
             write(
                 root / "outbounds.json",
                 json.dumps([
                     [
-                        {"key": "home", "tag": "home", "group": True},
-                        {"key": "home/home-1", "tag": "home-1", "group": False},
+                        {"key": "home", "tag": "home", "group": True, "parent": "", "disabled": False},
+                        {"key": "home/home-1", "tag": "home-1", "group": False, "parent": "home", "disabled": False},
                     ],
                     "Selection: failover",
                 ]),
@@ -435,6 +623,8 @@ class SmokeTests(unittest.TestCase):
                 "PROXY_SUITE_TEST_STATE": str(state),
                 "PROXY_SUITE_TEST_STATUS": str(root / "status.json"),
                 "PROXY_SUITE_TEST_OUTBOUNDS": str(root / "outbounds.json"),
+                "PROXY_SUITE_TEST_MISSING": "proxy-suite-route-mode@whitelist.service",
+                "PROXY_SUITE_TEST_FAIL_START": "proxy-suite-zapret.service",
             }
             command = ["dbus-run-session"]
             session_conf = env.get("DBUS_SESSION_CONFIG")

@@ -68,8 +68,25 @@ let
   routeModeSetterScript = generated.readDerivation routeModeControlScripts.setRouteModeScript;
   pinSetterScript = generated.readDerivation routeModeControlScripts.pinOutboundScript;
   routeModeRules = mkRouteModeRules routeModeFixture;
+
+  # Shell-level round trip: every mode, "default" included, is a value the writer
+  # stores and a reader gets back. A temp state file keeps it away from /run.
+  routeModeRoundTrip = pkgs.runCommand "proxy-suite-route-mode-roundtrip" { } ''
+    set -euo pipefail
+    state="$TMPDIR/route-mode"
+    for mode in default whitelist blacklist all-proxy all-bypass; do
+      ROUTE_MODE_STATE_FILE="$state" ${routeModeControlScripts.setRouteModeScript} "$mode" >/dev/null 2>&1
+      got="$(cat "$state")"
+      if [ "$got" != "$mode" ]; then
+        echo "route mode $mode round-tripped as '$got'" >&2
+        exit 1
+      fi
+    done
+    touch "$out"
+  '';
 in
 {
+  runtime = routeModeRoundTrip;
   assertions = [
     # proxy-ctl wrapper exports the volatile state file and baseline default.
     (
@@ -124,6 +141,10 @@ in
       # One case arm lists every mode the setter accepts.
       assert pkgs.lib.hasInfix "default | whitelist | blacklist | all-proxy | all-bypass)"
         routeModeSetterScript;
+      # One writer, one value for every mode: "default" is written, never removed.
+      assert pkgs.lib.hasInfix "state_file=" routeModeSetterScript;
+      assert !(pkgs.lib.hasInfix "rm -f" routeModeSetterScript);
+      assert pkgs.lib.hasInfix "\"$state_file\"" routeModeSetterScript;
       true
     )
 
