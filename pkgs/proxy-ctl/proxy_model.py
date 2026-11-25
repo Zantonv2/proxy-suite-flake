@@ -433,6 +433,8 @@ def outbound_rows(_):
     groups = inventory.get("groups") or {}
     # One Clash API read for every group's pick, only when there are groups.
     nows = ctl._group_nows() if groups else {}
+    # The backend's last probe of each proxy, as milliseconds; a tag it never tested is absent.
+    delays = ctl._proxy_delays()
     current = ctl._outbound_current()
     down = {t for t, m in (ctl._group_state().get("members") or {}).items() if isinstance(m, dict) and m.get("up") is False}
     reputation = ctl._reputation_by_tag()
@@ -467,6 +469,8 @@ def outbound_rows(_):
             "runtime": t in runtime or bool(group and group.get("runtime")),
             "parent_runtime": bool(parent and (groups.get(parent) or {}).get("runtime")),
             "disabled": t in disabled,
+            # A group shows the delay of the member it uses now; null while it has no pick.
+            "delay": delays.get(ctl._s(nows.get(t) or "")) if group is not None else delays.get(t),
         }
         # The member tag a group is using now, for front ends that show it as data.
         if group is not None:

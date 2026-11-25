@@ -78,6 +78,9 @@ ERROR_UNAVAILABLE = "org.freedesktop.DBus.Error.Unavailable"
 WRITE_TIMEOUT = 15.0
 # One confirmation read after a successful write, short enough not to compound the wait.
 CONFIRM_TIMEOUT = 3.0
+# TestGroups runs proxy-ctl, which caps its own run (GROUPS_TEST_BUDGET); this is the hard
+# stop above that, so a stuck backend still ends the call the panel is spinning on.
+TEST_GROUPS_TIMEOUT = 30.0
 
 # The marks proxy_model.outbound_rows() gives the front ends: pinned, selected, disabled.
 MARK_PINNED = "★"
@@ -110,6 +113,7 @@ METHOD_SIGNATURES = {
     "Status": "",
     "Outbounds": "",
     "Test": "as",
+    "TestGroups": "s",
     "Pin": "ss",
     "SetMode": "s",
     "SetTun": "b",
@@ -691,7 +695,7 @@ def build_outbounds(config: Config, status: Any = None) -> dict[str, Any]:
 def build_capabilities(config: Config) -> list[str]:
     caps = ["status", "outbounds"]
     if proxy_ctl_path(config) is not None:
-        caps.extend(["pin", "units"])
+        caps.extend(["pin", "units", "test"])
     if config.service_manager != "supervisor" and systemctl_path(config) is not None:
         caps.extend(["mode", "tun", "proxy", "zapret"])
     if read_endpoints(config)[0] is not None:
@@ -840,6 +844,46 @@ def pin_sync(config: Config, tag: str, group: str) -> None:
         if any(word in lowered for word in ("unknown group", "not in group", "unknown outbound")):
             raise InvalidArgs(error)
         raise Failed(error)
+
+
+def validate_test_scope(config: Config, scope: str) -> str:
+    """The proxy-ctl scope TestGroups passes on: "all" or one known group tag.
+
+    The groups come from the same inventory Pin validates against. No groups at all is
+    not a bad argument but a missing thing to test: the proxy is not running.
+    """
+    if not isinstance(scope, str):
+        raise InvalidArgs("TestGroups expects one scope string")
+    inventory = read_inventory(config, "proxy-suite-socks")
+    groups = (inventory or {}).get("groups") or {}
+    if not groups:
+        raise Unavailable("no outbound groups are available; is the proxy running?")
+    scope = scope.strip()
+    if scope in ("", "all"):
+        return "all"
+    if scope not in groups:
+        raise InvalidArgs(
+            f"unknown group '{scope}'; valid groups: {', '.join(sorted(groups))}"
+        )
+    return scope
+
+
+def test_groups_sync(config: Config, scope: str) -> int:
+    """Run `proxy groups test <scope> --json`; the reply says how many members it tested."""
+    argv = ["proxy", "groups", "test", validate_test_scope(config, scope), "--json"]
+    out, error = run_proxy_ctl(config, argv, timeout=TEST_GROUPS_TIMEOUT)
+    if error is not None:
+        lowered = error.lower()
+        if "is not available" in lowered or "are available" in lowered:
+            raise Unavailable(error)
+        if "unknown group" in lowered:
+            raise InvalidArgs(error)
+        raise Failed(error)
+    payload = decode_json(out or "")
+    tested = payload.get("tested") if isinstance(payload, dict) else None
+    if not isinstance(tested, int) or isinstance(tested, bool) or tested < 0:
+        raise Failed("proxy-ctl did not say how many members it tested")
+    return tested
 
 
 def _set_unit_sync(config: Config, unit: str, enabled: bool) -> bool:
@@ -1109,6 +1153,10 @@ class ProxySuiteInterface(ServiceInterface):
         raise RuntimeError("Test is dispatched by Server")
 
     @method()
+    def TestGroups(self, scope: SIG_S) -> SIG_U:
+        raise RuntimeError("TestGroups is dispatched by Server")
+
+    @method()
     def Pin(self, tag: SIG_S, group: SIG_S):
         raise RuntimeError("Pin is dispatched by Server")
 
@@ -1258,6 +1306,11 @@ class Server:
                     (self.outbounds or {}).get("backend") or "none",
                 )
                 self._reply(msg, "s", [json.dumps(payload, ensure_ascii=False)])
+            elif msg.member == "TestGroups":
+                tested = await asyncio.to_thread(
+                    test_groups_sync, self.cfg, msg.body[0]
+                )
+                self._reply(msg, SIG_U, [tested])
             elif msg.member == "Pin":
                 tag, group = msg.body
                 await asyncio.to_thread(pin_sync, self.cfg, tag, group)

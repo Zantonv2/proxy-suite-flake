@@ -114,6 +114,7 @@ Changes and secrets need root or the userControl group.
   proxy groups members <tag> set [member...]
                                          exactly these members, in this order
   proxy groups strategy <tag> failover|urltest|selector
+  proxy groups test [tag|all] [--json]   the backend's delay test of every member
   proxy priority [list]                  the top level in the order it is picked in
   proxy priority <tag> <n>|up|down|--clear
                                          lower goes first; up/down renumbers the top level
@@ -947,6 +948,7 @@ COMPLETE = {
             "rm": "remove a group added with groups add",
             "members": "add or remove a group's members",
             "strategy": "how a group picks: failover, urltest or selector",
+            "test": "the backend's delay test of every member",
         }
     },
     "proxy groups add": {
@@ -2642,6 +2644,33 @@ def _group_nows():
     return _group_nows_with(_clash)
 
 
+def _proxy_delays_with(clash):
+    """{tag: the last delay in ms} from the proxies' own history, for the tags it has tested.
+
+    The Clash API keeps one history entry per probe; the last is what the backend measured
+    most recently. A tag with no history, or an entry without an integer delay, is absent
+    rather than 0: 0 is a real answer, and "not known" is not.
+    """
+    status, body = clash("GET", "/proxies", timeout=5)
+    proxies = body.get("proxies") if status == 200 and isinstance(body, dict) else None
+    if not isinstance(proxies, dict):
+        return {}
+    delays = {}
+    for name, proxy in proxies.items():
+        history = proxy.get("history") if isinstance(proxy, dict) else None
+        if not isinstance(history, list) or not history:
+            continue
+        last = history[-1]
+        delay = last.get("delay") if isinstance(last, dict) else None
+        if isinstance(delay, int) and not isinstance(delay, bool):
+            delays[_s(name)] = delay
+    return delays
+
+
+def _proxy_delays():
+    return _proxy_delays_with(_clash)
+
+
 class _GroupsClash:
     """One instance's Clash API, and only it.
 
@@ -3141,6 +3170,76 @@ def _groups_list():
             print(f" {mark} {member}{'  (' + ', '.join(state) + ')' if state else ''}")
 
 
+# The whole `groups test` run is capped: each group is one Clash call, and a caller (the
+# D-Bus daemon behind a panel spinner) must not wait on a backend that stopped answering.
+GROUPS_TEST_BUDGET = 20.0
+
+
+def _group_delay(name, url, timeout):
+    """({member: the backend's delay in ms} or None, error) for one group's URL test.
+
+    Clash's /group/<name>/delay tests every member at once, over the urlTest URL. A
+    member it could not test has no integer delay, so it stays None rather than 0.
+    """
+    query = urllib.parse.urlencode({"url": url, "timeout": GROUP_TEST_TIMEOUT_MS})
+    status, body = _clash("GET", f"/group/{urllib.parse.quote(name, safe='')}/delay?{query}", timeout=timeout)
+    if status != 200 or not isinstance(body, dict):
+        return None, {0: "no API", 504: "timeout"}.get(status, "failed")
+    delays = {}
+    for member, result in body.items():
+        delay = result.get("delay") if isinstance(result, dict) else None
+        delays[_s(member)] = delay if isinstance(delay, int) and not isinstance(delay, bool) else None
+    return delays, None
+
+
+def cmd_groups_test(*args):
+    """Test every member of one group (or all): the backend's own URL test.
+
+    --json prints the payload the D-Bus TestGroups method reads: the number of members
+    tested and, per group, each member's delay in ms (null when the backend has none).
+    """
+    flags = [a for a in args if a.startswith("-")]
+    for flag in flags:
+        if flag != "--json":
+            usage("proxy groups test [tag|all] [--json]")
+    rest = [a for a in args if not a.startswith("-")]
+    if len(rest) > 1:
+        usage("proxy groups test [tag|all] [--json]")
+    _require_outbound_inventory()
+    groups = _outbound_groups()
+    if not groups:
+        die("No outbound groups are available - is proxy-suite-socks running?")
+    scope = rest[0] if rest else "all"
+    names = list(groups) if scope in ("", "all") else [scope]
+    for name in names:
+        if name not in groups:
+            die(f"Unknown group: {name}")
+    url = _s(_outbound_inventory().get("url") or URL_TEST_DEFAULT)
+    deadline = time.monotonic() + GROUPS_TEST_BUDGET
+    tested, results = 0, {}
+    for name in names:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            results[name] = {"error": "budget"}
+            continue
+        delays, error = _group_delay(name, url, min(GROUP_TEST_TIMEOUT_MS / 1000 + 3, remaining))
+        if delays is None:
+            results[name] = {"error": error}
+            continue
+        results[name] = {"delays": delays}
+        tested += len(delays)
+    if "--json" in flags:
+        print(json.dumps({"tested": tested, "groups": results}, ensure_ascii=False))
+        return
+    for name, result in results.items():
+        if "error" in result:
+            print(f"{name}: {result['error']}", file=sys.stderr)
+            continue
+        cells = "  ".join(f"{member} {delay if delay is not None else '-'} ms" for member, delay in result["delays"].items())
+        print(f"{name}: {len(result['delays'])} tested" + (f" - {cells}" if cells else ""))
+    print(f"Tested {tested} member{'s' if tested != 1 else ''}.")
+
+
 def cmd_groups(verb="list", *args):
     if verb == "list":
         _groups_list()
@@ -3209,6 +3308,8 @@ def cmd_groups(verb="list", *args):
             _write_group_file(tag, data)
         _runtime_reload()
         print(f"{tag}: {', '.join(members) or '(members from --sub/--match only)'}")
+    elif verb == "test":
+        cmd_groups_test(*args)
     elif verb == "strategy":
         if len(args) != 2 or args[1] not in GROUP_STRATEGIES:
             usage(f"proxy groups strategy <tag> {'|'.join(GROUP_STRATEGIES)}")
@@ -3220,7 +3321,7 @@ def cmd_groups(verb="list", *args):
         _runtime_reload()
         print(f"{tag}: {strategy}")
     else:
-        usage("proxy groups [list|add|rm|members|strategy]")
+        usage("proxy groups [list|add|rm|members|strategy|test]")
 
 
 # --- priority -----------------------------------------------------------------
