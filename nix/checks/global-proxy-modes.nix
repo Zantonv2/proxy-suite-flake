@@ -320,6 +320,8 @@ in
       in
       assert inbound.iproute2_table_index == checkConstants.tunAutoRouteTableIndex;
       assert inbound.iproute2_rule_index == checkConstants.tunAutoRouteRulePriority;
+      # Auto-routing permits auto_redirect, so the global TUN keeps the mixed stack.
+      assert inbound.stack == "mixed";
       assert tunDefaultConfig.route.auto_detect_interface == true;
       true
     )

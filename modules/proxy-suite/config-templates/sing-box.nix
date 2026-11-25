@@ -380,7 +380,12 @@ let
                 auto_route = tunAutoRoute;
                 auto_redirect = tunAutoRedirect;
                 strict_route = tunStrictRoute;
-                stack = "mixed";
+                # "mixed" runs TCP on the system stack, which Linux sing-box only reaches by
+                # redirecting into a local listener; that needs auto_redirect, and hence
+                # auto_route. An instance routed by our own fwmark policy rules (the per-app
+                # TUN, auto_route=false) has no such listener, so its re-injected SYNs are
+                # dropped and TCP hangs. Such an instance must use the userspace stack.
+                stack = if tunAutoRoute then "mixed" else "gvisor";
               }
               // lib.optionalAttrs tunAutoRoute {
                 iproute2_table_index = tunAutoRouteTableIndex;

@@ -107,6 +107,9 @@ in
       assert inbound.auto_route == false;
       assert inbound.auto_redirect == false;
       assert inbound.strict_route == false;
+      # The userspace stack: without auto_redirect, a mixed system TCP path would have no
+      # listener to redirect into and every connection would hang.
+      assert inbound.stack == "gvisor";
       assert !(inbound ? iproute2_table_index);
       assert !(inbound ? iproute2_rule_index);
       true
