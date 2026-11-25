@@ -2740,7 +2740,7 @@ class OutboundRowsTest(EnvTest):
             "top": ["home"],
         }
         self.patch("_outbound_inventory", lambda: inventory)
-        self.patch("_group_nows", lambda: {"home": "home-2"})
+        self.patch("_proxies", lambda: {"proxy": {"now": "home-2"}, "home": {"now": "home-2"}})
         self.patch("_outbound_current", lambda: "home-2")
         self.patch("_outbound_disabled", lambda: [])
         self.patch("_group_state", lambda: {})

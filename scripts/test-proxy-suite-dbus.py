@@ -335,6 +335,73 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(by_tag["home"]["mark"], "")
         self.assertFalse(by_tag["home"]["pinned"])
 
+    def test_snapshot_projects_outbounds_rows_and_keeps_status(self):
+        self.inventory()
+        rows = [
+            {
+                "key": "home", "tag": "home", "name": "home", "parent": "", "depth": 0,
+                "group": True, "mark": "★", "pinned": True, "current": False,
+                "disabled": False, "now": "home-1", "delay": 42, "ancestors": [],
+                "source": "group: failover", "notes": "pinned home-1", "reputation": "-",
+                "runtime": False, "parent_runtime": False,
+            },
+            {
+                "key": "home/home-1", "tag": "home-1", "name": "  home-1", "parent": "home",
+                "depth": 1, "group": False, "mark": "▸", "pinned": False, "current": True,
+                "disabled": False, "now": "", "delay": 17, "ancestors": ["home"],
+                "source": "sub:main", "notes": "", "reputation": "24 ms",
+                "runtime": False, "parent_runtime": False,
+            },
+        ]
+        status = {
+            "proxy": {"active": True}, "pinnedTag": "home-1", "currentTag": "home-1",
+            "currentGroup": "home",
+        }
+        tab = json.dumps([rows, "Selection: failover"])
+
+        def fake(config, argv, timeout=60.0):
+            if argv[:2] == ["status", "--json"]:
+                return json.dumps(status), None
+            return tab, None
+
+        with mock.patch.object(daemon, "run_proxy_ctl", side_effect=fake):
+            status_payload = daemon.build_status(self.cfg)
+            outbounds = daemon.build_outbounds(self.cfg, status_payload["status"])
+        capabilities = ["outbounds", "pin", "status"]
+        snapshot = daemon.build_snapshot(self.cfg, status_payload, outbounds, capabilities)
+        self.assertEqual(
+            set(snapshot), {"schemaVersion", "capabilities", "status", "outbounds"}
+        )
+        # No Status field is dropped: Snapshot carries the document Status() returns.
+        self.assertIs(snapshot["status"], status_payload)
+        self.assertEqual(snapshot["capabilities"], capabilities)
+        self.assertEqual(snapshot["outbounds"]["backend"], "socks")
+        self.assertEqual(snapshot["outbounds"]["summary"], "Selection: failover")
+        compact = snapshot["outbounds"]["rows"]
+        self.assertEqual([row["tag"] for row in compact], ["home", "home-1"])
+        omitted = {
+            "ancestors", "depth", "source", "notes", "reputation", "runtime",
+            "parent_runtime", "pinned",
+        }
+        for row in compact:
+            self.assertEqual(set(row), set(daemon.COMPACT_ROW_FIELDS))
+            self.assertFalse(omitted & set(row))
+        # Nothing Snapshot shows is absent from Outbounds: same values, compact only.
+        full = {row["tag"]: row for row in outbounds["rows"]}
+        for row in compact:
+            for field in daemon.COMPACT_ROW_FIELDS:
+                self.assertEqual(row[field], full[row["tag"]].get(field, row[field]))
+        self.assertEqual(compact[1]["delay"], 17)
+        self.assertEqual(compact[0]["now"], "home-1")
+        # The inventories a front end reads for pins/order are here; per-app stays behind.
+        self.assertEqual(
+            set(snapshot["outbounds"]["inventories"]), {"socks", "tun"}
+        )
+        self.assertEqual(
+            snapshot["outbounds"]["inventories"]["socks"]["pinned"], "home-1"
+        )
+        self.assertIsNone(snapshot["outbounds"]["inventories"]["tun"])
+
     def test_pin_rejects_unknown_group_member_and_tag_as_invalid_args(self):
         self.inventory()
         for tag, group in (("home-1", "nope"), ("nope", "home"), ("nope", "")):
@@ -468,6 +535,18 @@ async def smoke_assertions(name: str, object_path: str, log: Path, state: Path):
     assert rows["home-1"]["mark"] == "★", outbounds
     assert rows["home-1"]["pinned"] is True, outbounds
     assert rows["home"]["mark"] == "", outbounds
+
+    snapshot = json.loads(await iface.call_snapshot())
+    assert set(snapshot) == {"schemaVersion", "capabilities", "status", "outbounds"}, snapshot
+    assert snapshot["status"] == status, snapshot
+    compact = snapshot["outbounds"]["rows"]
+    assert [row["tag"] for row in compact] == ["home", "home-1"], snapshot
+    assert compact[0]["now"] == "home-1", compact
+    # One decode, the fields a front end renders: none of the full row's extras.
+    assert set(compact[0]) == {
+        "key", "tag", "name", "parent", "group", "mark", "now", "delay",
+        "disabled", "current",
+    }, compact
 
     test = json.loads(await iface.call_test(["home-1"]))
     assert test["degraded"] is False, test
@@ -627,8 +706,8 @@ class SmokeTests(unittest.TestCase):
                 root / "outbounds.json",
                 json.dumps([
                     [
-                        {"key": "home", "tag": "home", "group": True, "parent": "", "disabled": False},
-                        {"key": "home/home-1", "tag": "home-1", "group": False, "parent": "home", "disabled": False},
+                        {"key": "home", "tag": "home", "group": True, "parent": "", "disabled": False, "now": "home-1", "delay": 24},
+                        {"key": "home/home-1", "tag": "home-1", "group": False, "parent": "home", "disabled": False, "delay": 24},
                     ],
                     "Selection: failover",
                 ]),

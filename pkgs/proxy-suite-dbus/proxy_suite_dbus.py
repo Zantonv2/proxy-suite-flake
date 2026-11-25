@@ -112,6 +112,7 @@ UNIT_CONFIRM = {
 METHOD_SIGNATURES = {
     "Status": "",
     "Outbounds": "",
+    "Snapshot": "",
     "Test": "as",
     "TestGroups": "s",
     "Pin": "ss",
@@ -145,6 +146,11 @@ class Unavailable(Exception):
 def now() -> str:
     """UTC RFC 3339, second precision, as the contract says."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _string(value: Any) -> str:
+    """A JSON field as a string, empty when the producer sent another type."""
+    return value if isinstance(value, str) else ""
 
 
 def stable(payload: Any) -> Any:
@@ -692,6 +698,83 @@ def build_outbounds(config: Config, status: Any = None) -> dict[str, Any]:
     return payload
 
 
+# Snapshot's rows carry only the fields a front end renders, so one decode fits a panel's
+# CPU budget: key, tag, name, parent, group, mark, now, delay, disabled, current.
+# Outbounds() keeps the full rows (ancestors, depth, source, notes, reputation, runtime,
+# parent_runtime, pinned) for callers that need them; Snapshot exposes no field Outbounds
+# does not (build_snapshot projects Outbounds' own rows; nothing new is read).
+COMPACT_ROW_FIELDS = (
+    "key",
+    "tag",
+    "name",
+    "parent",
+    "group",
+    "mark",
+    "now",
+    "delay",
+    "disabled",
+    "current",
+)
+
+
+def compact_outbound_row(row: dict[str, Any]) -> dict[str, Any]:
+    """One Outbounds row reduced to COMPACT_ROW_FIELDS, typed like the full row."""
+    delay = row.get("delay")
+    return {
+        "key": _string(row.get("key")),
+        "tag": _string(row.get("tag")),
+        "name": _string(row.get("name")),
+        "parent": _string(row.get("parent")),
+        "group": row.get("group") is True,
+        "mark": _string(row.get("mark")),
+        "now": _string(row.get("now")),
+        "delay": delay if isinstance(delay, int) and not isinstance(delay, bool) else None,
+        "disabled": row.get("disabled") is True,
+        "current": row.get("current") is True,
+    }
+
+
+def compact_outbound_rows(rows: Any) -> list[dict[str, Any]]:
+    if not isinstance(rows, list):
+        return []
+    return [compact_outbound_row(row) for row in rows if isinstance(row, dict)]
+
+
+def build_snapshot(
+    config: Config, status: Any, outbounds: Any, capabilities: list[str]
+) -> dict[str, Any]:
+    """One object a front end decodes once: status, capabilities and compact rows.
+
+    `status` is the same document Status() returns, so no Status field is lost here.
+    `outbounds` keeps the group/member structure (key, parent, group, name), the
+    backend/summary and the socks/tun inventories a front end reads for group pins and
+    order. `inventories.perAppTun` stays on Outbounds(): no panel renders it, and it
+    would repeat the same tags/sources a second time.
+    """
+    source = outbounds if isinstance(outbounds, dict) else {}
+    inventories = source.get("inventories")
+    if not isinstance(inventories, dict):
+        inventories = {}
+    compact: dict[str, Any] = {
+        "backend": _string(source.get("backend")) or "none",
+        "summary": _string(source.get("summary")),
+        "rows": compact_outbound_rows(source.get("rows")),
+        "inventories": {
+            "socks": inventories.get("socks"),
+            "tun": inventories.get("tun"),
+        },
+    }
+    error = source.get("error")
+    if isinstance(error, str):
+        compact["error"] = error
+    return {
+        "schemaVersion": config.schema_version,
+        "capabilities": list(capabilities),
+        "status": status,
+        "outbounds": compact,
+    }
+
+
 def build_capabilities(config: Config) -> list[str]:
     caps = ["status", "outbounds"]
     if proxy_ctl_path(config) is not None:
@@ -1149,6 +1232,10 @@ class ProxySuiteInterface(ServiceInterface):
         return self._server.outbounds_json
 
     @method()
+    def Snapshot(self) -> SIG_S:
+        return self._server.snapshot_json
+
+    @method()
     def Test(self, tags: SIG_AS) -> SIG_S:
         raise RuntimeError("Test is dispatched by Server")
 
@@ -1190,6 +1277,8 @@ class Server:
         self.outbounds: Any = None
         self.status_json = "{}"
         self.outbounds_json = "{}"
+        self.snapshot: Any = None
+        self.snapshot_json = "{}"
         self.capabilities: list[str] = []
         self.interface: ProxySuiteInterface | None = None
         self.dbus: Any = None
@@ -1217,6 +1306,12 @@ class Server:
                 status["pending"] = self.pending
         outbounds = build_outbounds(self.cfg, status.get("status"))
         capabilities = build_capabilities(self.cfg)
+        # Snapshot is assembled from the payloads just built, so it costs one projection
+        # here and one cached string per read (see build_snapshot for the compact rows).
+        snapshot = build_snapshot(self.cfg, status, outbounds, capabilities)
+        if snapshot != self.snapshot:
+            self.snapshot = snapshot
+            self.snapshot_json = json.dumps(snapshot, ensure_ascii=False)
 
         changed: dict[str, Any] = {}
         if stable(status) != stable(self.status):
@@ -1251,8 +1346,16 @@ class Server:
         except Exception:
             LOG.exception("could not emit PropertiesChanged")
 
-    def refresh_if_stale(self, seconds: float = 1.0) -> None:
-        if time.monotonic() - self._last_refresh >= seconds:
+    def refresh_if_stale(self, seconds: float | None = None) -> None:
+        """Re-read only once per refresh window: the cached payload is the contract.
+
+        A method call used to force a rebuild after one second, so a panel polling three
+        methods every 5 s plus the background loop could rebuild the payloads (and run
+        proxy-ctl twice) more than once per window. The window is the interval the daemon
+        logs and the interval PropertiesChanged uses.
+        """
+        window = self.cfg.refresh_interval if seconds is None else seconds
+        if time.monotonic() - self._last_refresh >= window:
             self.refresh()
 
     async def uid_for(self, sender: str | None) -> int:
@@ -1281,7 +1384,7 @@ class Server:
                     f"{msg.member} expects signature '{expected}', got '{msg.signature}'"
                 )
             uid = await self.uid_for(msg.sender)
-            if msg.member in ("Status", "Outbounds"):
+            if msg.member in ("Status", "Outbounds", "Snapshot"):
                 authorize(self.cfg, uid, None)
             elif msg.member == "Test":
                 authorize(self.cfg, uid, "member")
@@ -1295,6 +1398,8 @@ class Server:
                 self._reply(msg, "s", [self.status_json])
             elif msg.member == "Outbounds":
                 self._reply(msg, "s", [self.outbounds_json])
+            elif msg.member == "Snapshot":
+                self._reply(msg, "s", [self.snapshot_json])
             elif msg.member == "Test":
                 tags = msg.body[0] if msg.body else []
                 payload = await asyncio.to_thread(
@@ -1310,6 +1415,9 @@ class Server:
                 tested = await asyncio.to_thread(
                     test_groups_sync, self.cfg, msg.body[0]
                 )
+                # The test rewrites the backend's delay history: rebuild at once so the
+                # next Outbounds/Status/Snapshot carries the fresh delays.
+                self.refresh()
                 self._reply(msg, SIG_U, [tested])
             elif msg.member == "Pin":
                 tag, group = msg.body
@@ -1390,9 +1498,12 @@ def message_handler(server: Server):
 
 async def _refresh_loop(server: Server) -> None:
     while True:
-        await asyncio.sleep(max(server.cfg.refresh_interval, 1))
+        interval = max(server.cfg.refresh_interval, 1)
+        await asyncio.sleep(interval)
         try:
-            server.refresh()
+            # A method call just before this tick may have refreshed already; do not pay
+            # for a second proxy-ctl run in the same window.
+            server.refresh_if_stale(interval * 0.5)
         except Exception:
             LOG.exception("refresh failed")
 
@@ -1441,12 +1552,14 @@ async def _serve(config: Config) -> None:
 def _print_payloads(config: Config) -> int:
     status = build_status(config)
     outbounds = build_outbounds(config, status.get("status"))
+    capabilities = build_capabilities(config)
     print(
         json.dumps(
             {
                 "status": status,
                 "outbounds": outbounds,
-                "capabilities": build_capabilities(config),
+                "snapshot": build_snapshot(config, status, outbounds, capabilities),
+                "capabilities": capabilities,
             },
             indent=2,
             ensure_ascii=False,

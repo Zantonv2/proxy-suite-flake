@@ -2631,30 +2631,49 @@ def _group_state():
     return state if isinstance(state, dict) else {}
 
 
-def _group_nows_with(clash):
-    """{group: the member it uses now} for every sing-box group, the top-level "proxy" included."""
-    status, body = clash("GET", "/proxies", timeout=5)
+def _proxies_with(clash=None):
+    """The Clash /proxies document: one GET /proxies, {} when the API cannot answer.
+
+    Both the group picks ("now") and each proxy's last delay live in this one document, so
+    a caller that needs both reads it once (see outbound_rows). The front-end poll rebuilds
+    the rows once per proxy-suite-dbus refresh window, so this is one read per window, not
+    one per D-Bus call.
+    """
+    status, body = (clash or _clash)("GET", "/proxies", timeout=5)
     proxies = body.get("proxies") if status == 200 and isinstance(body, dict) else None
-    if not isinstance(proxies, dict):
-        return {}
+    return proxies if isinstance(proxies, dict) else {}
+
+
+def _group_nows_from(proxies):
+    """{group: the member it uses now} for every sing-box group, the top-level "proxy" included."""
     return {_s(name): _s(p["now"]) for name, p in proxies.items() if isinstance(p, dict) and p.get("now")}
+
+
+def _clash_current_from(proxies):
+    """What the top-level "proxy" group dials now, "" when the document does not say."""
+    entry = proxies.get("proxy")
+    return _s(entry.get("now") or "") if isinstance(entry, dict) else ""
+
+
+def _group_nows_with(clash):
+    return _group_nows_from(_proxies_with(clash))
 
 
 def _group_nows():
     return _group_nows_with(_clash)
 
 
-def _proxy_delays_with(clash):
+def _proxies():
+    return _proxies_with(_clash)
+
+
+def _proxy_delays_from(proxies):
     """{tag: the last delay in ms} from the proxies' own history, for the tags it has tested.
 
     The Clash API keeps one history entry per probe; the last is what the backend measured
     most recently. A tag with no history, or an entry without an integer delay, is absent
     rather than 0: 0 is a real answer, and "not known" is not.
     """
-    status, body = clash("GET", "/proxies", timeout=5)
-    proxies = body.get("proxies") if status == 200 and isinstance(body, dict) else None
-    if not isinstance(proxies, dict):
-        return {}
     delays = {}
     for name, proxy in proxies.items():
         history = proxy.get("history") if isinstance(proxy, dict) else None
@@ -2665,6 +2684,10 @@ def _proxy_delays_with(clash):
         if isinstance(delay, int) and not isinstance(delay, bool):
             delays[_s(name)] = delay
     return delays
+
+
+def _proxy_delays_with(clash):
+    return _proxy_delays_from(_proxies_with(clash))
 
 
 def _proxy_delays():

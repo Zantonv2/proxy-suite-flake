@@ -594,7 +594,7 @@ class ModelTest(unittest.TestCase):
     def test_load_tab(self):
         tab = next(t for t in model.TABS if t.id == "outbounds")
         inventory = {"tags": ["a", "b"], "pinned": "b", "detours": {"a": "b"}, "excluded": ["b"]}
-        with mock.patch.object(ctl, "_outbound_current", lambda: "a"), mock.patch.object(ctl, "_reputation_by_tag", lambda: {}), mock.patch.object(ctl, "_runtime_tags", lambda kind: []), mock.patch.object(ctl, "_outbound_inventory", lambda: inventory):
+        with mock.patch.object(ctl, "_proxies", lambda: {"proxy": {"now": "a"}}), mock.patch.object(ctl, "_outbound_current", lambda: "a"), mock.patch.object(ctl, "_reputation_by_tag", lambda: {}), mock.patch.object(ctl, "_runtime_tags", lambda kind: []), mock.patch.object(ctl, "_outbound_inventory", lambda: inventory):
             rows, summary = model.load_tab(tab, {})
         self.assertEqual([(r["tag"], r["mark"], r["notes"]) for r in rows], [("a", "▸", "via b"), ("b", "★", "never picked")])
         self.assertIn("Pinned: b", summary)
@@ -637,7 +637,7 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.load_tab(broken, {}), ([], "✗ backend gone"))
         # outbounds.d is root-only: the inventory still says which are runtime, so they can be removed.
         inventory["sources"] = {"a": "runtime"}
-        with mock.patch.object(ctl, "_outbound_current", lambda: ""), mock.patch.object(ctl, "_reputation_by_tag", lambda: {}), mock.patch.object(ctl, "_runtime_tags", lambda kind: []), mock.patch.object(ctl, "_outbound_inventory", lambda: inventory):
+        with mock.patch.object(ctl, "_proxies", lambda: {"proxy": {}}), mock.patch.object(ctl, "_outbound_current", lambda: ""), mock.patch.object(ctl, "_reputation_by_tag", lambda: {}), mock.patch.object(ctl, "_runtime_tags", lambda kind: []), mock.patch.object(ctl, "_outbound_inventory", lambda: inventory):
             rows, _ = model.load_tab(tab, {})
         self.assertEqual([(r["source"], r["runtime"]) for r in rows], [("runtime", True), ("-", False)])
 
@@ -653,7 +653,11 @@ class ModelTest(unittest.TestCase):
         }
         with (
             mock.patch.object(ctl, "_outbound_current", lambda: "warp"),
-            mock.patch.object(ctl, "_group_nows", lambda: {"proxy": "warp", "warp": "warp-2"}),
+            mock.patch.object(
+                ctl,
+                "_proxies",
+                lambda: {"proxy": {"now": "warp"}, "warp": {"now": "warp-2"}},
+            ),
             mock.patch.object(ctl, "_group_state", lambda: {"members": {"warp-1": {"up": False}}}),
             mock.patch.object(ctl, "_reputation_by_tag", lambda: {}),
             mock.patch.object(ctl, "_runtime_tags", lambda kind: []),
@@ -691,7 +695,7 @@ class ModelTest(unittest.TestCase):
         """Disabled: marked, never offered a pin, and enabled again rather than disabled twice."""
         tab = next(t for t in model.TABS if t.id == "outbounds")
         inventory = {"tags": ["a", "b"], "pinned": "", "excluded": ["b"], "disabled": ["b"]}
-        with mock.patch.object(ctl, "_outbound_current", lambda: "a"), mock.patch.object(ctl, "_reputation_by_tag", lambda: {}), mock.patch.object(ctl, "_runtime_tags", lambda kind: []), mock.patch.object(ctl, "_outbound_inventory", lambda: inventory), mock.patch.object(ctl, "env", lambda name, default="": ""):
+        with mock.patch.object(ctl, "_proxies", lambda: {"proxy": {"now": "a"}}), mock.patch.object(ctl, "_outbound_current", lambda: "a"), mock.patch.object(ctl, "_reputation_by_tag", lambda: {}), mock.patch.object(ctl, "_runtime_tags", lambda kind: []), mock.patch.object(ctl, "_outbound_inventory", lambda: inventory), mock.patch.object(ctl, "env", lambda name, default="": ""):
             rows, _ = model.load_tab(tab, {})
             self.assertEqual([(r["mark"], r["notes"], r["disabled"]) for r in rows], [("▸", "", False), ("✕", "disabled", True)])
             labels = {a.key: a.label for a in model.applicable(tab, rows[1])}

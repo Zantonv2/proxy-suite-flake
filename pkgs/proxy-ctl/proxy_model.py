@@ -431,11 +431,14 @@ def outbound_rows(_):
     excluded = set(inventory.get("excluded") or [])
     disabled = set(ctl._outbound_disabled())
     groups = inventory.get("groups") or {}
-    # One Clash API read for every group's pick, only when there are groups.
-    nows = ctl._group_nows() if groups else {}
+    # One Clash API read for the group picks, the last delays and the current outbound:
+    # /proxies carries all three. The daemon rebuilds this once per refresh window, so an
+    # Outbounds call is served from the cache, not another GET /proxies.
+    proxies = ctl._proxies()
+    nows = ctl._group_nows_from(proxies) if groups else {}
     # The backend's last probe of each proxy, as milliseconds; a tag it never tested is absent.
-    delays = ctl._proxy_delays()
-    current = ctl._outbound_current()
+    delays = ctl._proxy_delays_from(proxies)
+    current = ctl._clash_current_from(proxies)
     down = {t for t, m in (ctl._group_state().get("members") or {}).items() if isinstance(m, dict) and m.get("up") is False}
     reputation = ctl._reputation_by_tag()
     # outbounds.d is root-only; the inventory says "runtime" for what the backend loaded from it.

@@ -63,6 +63,9 @@ same methods. There the caller is already the only user, so scope checks collaps
     <method name="Outbounds">
       <arg name="json" type="s" direction="out"/>
     </method>
+    <method name="Snapshot">
+      <arg name="json" type="s" direction="out"/>
+    </method>
     <method name="Test">
       <arg name="tags" type="as" direction="in"/>
       <arg name="json" type="s" direction="out"/>
@@ -195,6 +198,54 @@ it uses the same glyphs as `proxy_model.outbound_rows()`: `★` pinned, `▸` se
 booleans; `disabled` already existed. The glyphs are display values whose meaning is
 fixed, so a front end that wants machine data reads the booleans. `now` on a group row is
 the group's selected member tag, empty when the backend cannot tell.
+
+### `Snapshot() -> s`
+
+One object for a front end that renders the panel: one call and one decode per cycle
+instead of `Status` + `Outbounds` + a properties read. It is assembled from the same
+cached payloads, so it is exactly as fresh as `Status`/`Outbounds`.
+
+```json
+{
+  "schemaVersion": 1,
+  "capabilities": ["outbounds", "pin", "status", "test"],
+  "status": { "schemaVersion": 1, "generatedAt": "…", "status": { "pinnedTag": "home-1", "…": "…" } },
+  "outbounds": {
+    "backend": "socks",
+    "summary": "Selection: failover   Pinned: home-1   Current: home-1",
+    "rows": [
+      { "key": "home", "tag": "home", "name": "home", "parent": "", "group": true,
+        "mark": "▸", "now": "home-1", "delay": 222, "disabled": false, "current": false }
+    ],
+    "inventories": { "socks": { "pinned": "home-1", "top": ["home"], "…": "…" }, "tun": null }
+  }
+}
+```
+
+`status` is the document `Status()` returns, unchanged: no Status field is dropped.
+`outbounds` keeps the group/member structure (`key`, `parent`, `group`, the indented
+`name`), the backend/summary and `inventories.socks`/`inventories.tun` (the pin, the
+group order and the members a front end resolves); `inventories.perAppTun` stays on
+`Outbounds()` so the same tag/source map is not sent twice. Its `rows` carry only the
+fields a front end renders:
+
+| Field | Meaning |
+|---|---|
+| `key` | `parent/member` path, unique in the tab |
+| `tag` | the outbound or group tag |
+| `name` | display name, two spaces of indent per depth |
+| `parent` | the group holding this row, `""` at the top level |
+| `group` | true for a group row |
+| `mark` | `★` pinned, `▸` selected, `✕` disabled, `""` otherwise |
+| `now` | for a group, the member it uses now; `""` otherwise |
+| `delay` | the backend's last delay in ms, `null` when it never tested it |
+| `disabled` | the row is disabled |
+| `current` | the row is the backend's current outbound |
+
+The full rows (with `ancestors`, `depth`, `source`, `notes`, `reputation`, `runtime`,
+`parent_runtime`, `pinned`) and `inventories.perAppTun` stay on `Outbounds()`; Snapshot
+exposes nothing `Outbounds` does not, it only omits fields. A group row's `delay` is the
+delay of the member it uses now, as in the CLI.
 
 ### `Test(tags: as) -> s`
 
@@ -334,7 +385,12 @@ and the `/run/proxy-suite-*/outbounds.json` inventories, all read by the
 method call refreshes a stale cache before answering.
 
 The daemon does not emit at a higher rate than `refreshInterval` (default 5 s), and never
-emits an identical payload.
+emits an identical payload. Method calls share that window: a read refreshes the cached
+payload only when it is older than `refreshInterval`, so a panel polling every 5 s costs
+one refresh per window, not one per call. Within a window the rows are built once, from a
+single `GET /proxies` (the group picks and the per-proxy delays come from that one
+document); `Pin`, `SetMode`, `TestGroups` and the group test rebuild immediately, so the
+next read is fresh.
 
 ## Mapping to existing pieces
 
@@ -342,6 +398,7 @@ emits an identical payload.
 |---|---|---|
 | `Status` | `proxy-ctl status --json` -> `proxy_ctl._status_snapshot()` | Units via `systemctl show`; route mode from `/run/proxy-suite/route-mode`; outbound and groups from the runtime inventory proxy-ctl already reads; autoProxy and zapret state files. |
 | `Outbounds` | `proxy-ctl status --tab outbounds` -> `proxy_model.outbound_rows()` | Rows plus `summary`. Merge the inventories below for TUN-only. |
+| `Snapshot` | the cached `Status` and `Outbounds` payloads | One object: status, capabilities, compact rows (no inventories). |
 | `Test` | TCP connect to `outbound-endpoints.json` (the file `proxy-ctl proxy outbounds test --ping` reads) | No Clash API, no broker, no secret. Per-tag degraded result when the endpoints file is absent. |
 | `Pin` | `proxy-ctl proxy pin <tag> [--in <group>]` / `proxy unpin [--in <group>]` | Scope `routing`. The two D-Bus arguments are the CLI's tag and `--in` group; the old slash form is rejected. |
 | `SetMode` | `proxy-suite-route-mode@<mode>.service` | Scope `routing`. `default` is the `default` instance. |
@@ -409,7 +466,7 @@ from `options/user-control-scopes.nix`.
 
 | Call | Root | userControl group with scope |
 |---|---|---|
-| `Status()`, `Outbounds()`, property reads | yes | any member (read-only, no secrets) |
+| `Status()`, `Outbounds()`, `Snapshot()`, property reads | yes | any member (read-only, no secrets) |
 | `Test(tags)` | yes | any member (timings only; endpoint addresses never leave the host) |
 | `Pin(tag, group)` | yes | `routing` |
 | `SetMode(mode)` | yes | `routing` |
