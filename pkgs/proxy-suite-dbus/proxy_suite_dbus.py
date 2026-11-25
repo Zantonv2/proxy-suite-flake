@@ -91,6 +91,21 @@ SIG_S = "s"
 SIG_U = "u"
 SIG_AS = "as"
 
+# The ancillary units SetUnit may switch, each with the proxy-ctl verb that owns its
+# start/stop (cmd_warp, and the `tg` toggle). The argv is built from this table and the
+# boolean, never from the caller's string: no other unit is reachable.
+UNIT_TOGGLES = {
+    "tg-ws-proxy": "tg",
+    "warp": "warp",
+}
+
+# The units a toggle writes, when a single stable name exists to read back. `warp` may
+# own one unit per WARP device, which this daemon cannot enumerate (WARP_DEVICES lives in
+# the proxy-ctl wrapper, not here), so it gets no confirmation read.
+UNIT_CONFIRM = {
+    "tg-ws-proxy": ("proxy-suite-tg-ws-proxy.service",),
+}
+
 METHOD_SIGNATURES = {
     "Status": "",
     "Outbounds": "",
@@ -100,6 +115,7 @@ METHOD_SIGNATURES = {
     "SetTun": "b",
     "SetProxy": "b",
     "SetZapret": "b",
+    "SetUnit": "sb",
 }
 
 
@@ -675,7 +691,7 @@ def build_outbounds(config: Config, status: Any = None) -> dict[str, Any]:
 def build_capabilities(config: Config) -> list[str]:
     caps = ["status", "outbounds"]
     if proxy_ctl_path(config) is not None:
-        caps.append("pin")
+        caps.extend(["pin", "units"])
     if config.service_manager != "supervisor" and systemctl_path(config) is not None:
         caps.extend(["mode", "tun", "proxy", "zapret"])
     if read_endpoints(config)[0] is not None:
@@ -942,6 +958,31 @@ def set_zapret_sync(config: Config, enabled: bool) -> dict[str, Any] | None:
     return _pending(config, "SetZapret", [{"unit": unit, "enabled": enabled}] if wrote else [])
 
 
+def set_unit_sync(config: Config, unit: str, enabled: bool) -> dict[str, Any] | None:
+    """SetUnit: switch one ancillary unit through proxy-ctl, never an arbitrary name.
+
+    The argv comes from UNIT_TOGGLES and the boolean alone: `proxy-ctl tg on|off` is the
+    same path as `proxy-ctl tg`, and `proxy-ctl warp on|off` takes every WARP device
+    (or the one unit a wrapper from before WARP_DEVICES knows), as cmd_warp does.
+    """
+    if not isinstance(unit, str) or unit not in UNIT_TOGGLES:
+        raise InvalidArgs("SetUnit: expected one of " + ", ".join(sorted(UNIT_TOGGLES)))
+    argv = [UNIT_TOGGLES[unit], "on" if enabled else "off"]
+    _out, error = run_proxy_ctl(config, argv, timeout=WRITE_TIMEOUT)
+    if error is not None:
+        lowered = error.lower()
+        # proxy-ctl absent, or the unit not in this configuration: nothing to toggle.
+        if "not available" in lowered or "not enabled" in lowered:
+            raise Unavailable(error)
+        raise Failed(error)
+    checks: list[dict[str, Any]] = []
+    if config.service_manager != "supervisor" and systemctl_path(config) is not None:
+        checks = [
+            {"unit": name, "enabled": enabled} for name in UNIT_CONFIRM.get(unit, ())
+        ]
+    return _pending(config, "SetUnit", checks)
+
+
 def set_mode_sync(config: Config, mode: str) -> dict[str, Any] | None:
     if mode not in MODES:
         raise InvalidArgs("SetMode: expected one of " + ", ".join(MODES))
@@ -1086,6 +1127,10 @@ class ProxySuiteInterface(ServiceInterface):
     @method()
     def SetZapret(self, enabled: SIG_B):
         raise RuntimeError("SetZapret is dispatched by Server")
+
+    @method()
+    def SetUnit(self, unit: SIG_S, enabled: SIG_B):
+        raise RuntimeError("SetUnit is dispatched by Server")
 
 
 class Server:
@@ -1240,6 +1285,13 @@ class Server:
             elif msg.member == "SetZapret":
                 self.pending = await asyncio.to_thread(
                     set_zapret_sync, self.cfg, bool(msg.body[0])
+                )
+                self.refresh()
+                self._reply(msg)
+            elif msg.member == "SetUnit":
+                unit, enabled = msg.body
+                self.pending = await asyncio.to_thread(
+                    set_unit_sync, self.cfg, unit, bool(enabled)
                 )
                 self.refresh()
                 self._reply(msg)
