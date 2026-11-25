@@ -30,6 +30,32 @@ let
   # Past TUN and TProxy. Setting a mark takes CAP_NET_ADMIN, which a rootless host lacks,
   # and has nothing to capture its traffic anyway.
   mark = if cfg.host.privileged then cfg.proxy.tproxy.proxyMark else null;
+  bypassRulePriority = derived.constants.proxyMarkBypassRulePriority;
+  # The tunnel's own sockets carry the mark, and a global TUN would capture its WireGuard
+  # handshake without this rule: the same one AmneziaWG installs for its profiles. An
+  # existing rule (AWG's, or another tunnel's) is left alone, and so is the rule on stop:
+  # the kernel does not record who added it, AWG's own teardown clears the shared rule, and
+  # another tunnel may still depend on it. It matches no packet once nothing sets the mark.
+  proxyMarkBypassUp =
+    pkgs.writeShellScript "proxy-suite-wg-tunnel-bypass" ''
+      set -euo pipefail
+      # ip rule show prints the mark in hex.
+      mark=0x${lib.toHexString mark}
+      present() {
+        ${pkgs.iproute2}/bin/ip "$1" rule show 2>/dev/null \
+          | ${pkgs.gnugrep}/bin/grep -Eq "^${toString bypassRulePriority}:.* fwmark $mark .*lookup main$"
+      }
+      # IPv4 is required: without it a global TUN captures the handshake. IPv6 is
+      # best-effort, and only when the proxy carries IPv6.
+      if ! present -4; then
+        ${pkgs.iproute2}/bin/ip -4 rule add pref ${toString bypassRulePriority} fwmark ${toString mark} lookup main
+      fi
+      ${lib.optionalString cfg.proxy.ipv6 ''
+        if ! present -6; then
+          ${pkgs.iproute2}/bin/ip -6 rule add pref ${toString bypassRulePriority} fwmark ${toString mark} lookup main 2>/dev/null || true
+        fi
+      ''}
+    '';
   # The tunnel's own listener takes the hop login ($HOP_PASSWORD), from curl's stdin.
   probe = port: url: ''
     printf 'proxy-user = "${derived.constants.hopUser}:%s"\n' "$HOP_PASSWORD" | ${pkgs.curl}/bin/curl -K - -s --noproxy "" \
@@ -273,6 +299,10 @@ let
         RuntimeDirectory = runtimeDirectory;
         RuntimeDirectoryMode = "0750";
         UMask = "0077";
+      }
+      // lib.optionalAttrs (mark != null) {
+        # Before the tunnel can send a handshake; the stop leaves the rule (see above).
+        ExecStartPre = [ proxyMarkBypassUp ];
       }
       // lib.optionalAttrs (endpointCandidates != [ ]) {
         StateDirectory = "proxy-suite/wg-tunnel";

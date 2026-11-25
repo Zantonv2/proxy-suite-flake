@@ -298,8 +298,9 @@ let
     # grep finds nothing when none is up, which pipefail would make this script's failure.
     exit 0
   '';
-  # Keep proxy backend sockets (proxyMark) out of AWG's default-route table.
-  proxyBypassRulePriority = 8998;
+  # Keep proxy backend sockets (proxyMark) out of AWG's default-route table: the same rule
+  # a marked WARP/AmneziaWG tunnel installs for its own handshake.
+  proxyBypassRulePriority = derived.constants.proxyMarkBypassRulePriority;
   bypassRule =
     family: action:
     "${pkgs.iproute2}/bin/ip ${family} rule ${action} pref ${toString proxyBypassRulePriority} fwmark ${toString cfg.proxy.tproxy.proxyMark} lookup main";

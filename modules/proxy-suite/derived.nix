@@ -1470,6 +1470,11 @@ let
 
     tunAutoRouteTableIndex = 2022;
     tunAutoRouteRulePriority = 9000;
+    # proxy.tproxy.proxyMark's own sockets (a WARP/AmneziaWG tunnel's handshake among them)
+    # take the main table, ahead of the TUN's auto-route (9000) and behind tg-ws-proxy's
+    # rule (8999). AmneziaWG installs it for its profiles; a sing-box WARP tunnel installs
+    # it for itself.
+    proxyMarkBypassRulePriority = 8998;
     # Pure-XRay global TUN, below 8998/8999 (AmneziaWG and tg-ws-proxy bypasses).
     # proxyMark sockets and proxy-suite's own daemons (the inbound XRay, replies to its
     # clients included) stay out of the TUN.

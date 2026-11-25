@@ -59,6 +59,47 @@ let
     configFile = null;
   };
   autoTunnel = tunnelOf auto;
+  # A global TUN: the tunnel's marked handshake needs the bypass rule.
+  tunned = mkProxySuite {
+    enable = true;
+    warp = {
+      enable = true;
+      configFile = profile;
+      asOutbound = "singBox";
+    };
+    proxy = {
+      enable = true;
+      backend = "sing-box";
+      tun.enable = true;
+    };
+  };
+  tunnedTunnel = tunned.config.systemd.services."proxy-suite-warp-tunnel";
+  tunnedBypass = generated.readDerivation (builtins.head tunnedTunnel.serviceConfig.ExecStartPre);
+  # The priority comes from the module's constant, never a literal in the script.
+  bypassPriority = (import ../../modules/proxy-suite/derived.nix {
+    lib = pkgs.lib;
+    cfg = tunned.config.services.proxy-suite;
+  }).constants.proxyMarkBypassRulePriority;
+
+  # Rootless: no mark, so no rule to install (and no CAP_NET_ADMIN anyway).
+  rootless = evalProxySuite [
+    {
+      system.stateVersion = "26.05";
+      services.proxy-suite = {
+        enable = true;
+        host.privileged = pkgs.lib.mkForce false;
+        warp = {
+          enable = true;
+          configFile = profile;
+          asOutbound = "singBox";
+        };
+        proxy = {
+          enable = true;
+          backend = "sing-box";
+        };
+      };
+    }
+  ];
   generator = mkFixture "sing-box" {
     asOutbound = "singBox";
     configFile = null;
@@ -480,6 +521,27 @@ in
       # a has the configFile, so only b registers.
       assert !(devices.config.systemd.services ? proxy-suite-warp);
       assert devices.config.systemd.services ? proxy-suite-warp-register-b;
+      true
+    )
+    # The marked handshake bypasses a global TUN: both families' rules go in before the
+    # tunnel starts, idempotently, at AmneziaWG's shared priority (below tg-ws's 8999 and
+    # the TUN's 9000).
+    (
+      assert hasInfix "rule show" tunnedBypass;
+      assert hasInfix "ip -4 rule add pref ${toString bypassPriority} fwmark" tunnedBypass;
+      assert hasInfix "ip -6 rule add pref ${toString bypassPriority} fwmark" tunnedBypass;
+      assert hasInfix "lookup main" tunnedBypass;
+      assert bypassPriority < 8999 && bypassPriority < 9000;
+      assert builtins.length tunnedTunnel.serviceConfig.ExecStartPre == 1;
+      true
+    )
+    # Rootless: the mark is null, and no rule (or rule script) is generated.
+    (
+      let
+        svc = rootless.config.systemd.services."proxy-suite-warp-tunnel";
+      in
+      assert !(svc.serviceConfig ? ExecStartPre);
+      assert !(hasInfix "rule add pref" (tunnelOf rootless));
       true
     )
   ]
