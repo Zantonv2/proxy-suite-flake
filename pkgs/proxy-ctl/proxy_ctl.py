@@ -584,7 +584,25 @@ def must(*args):
         sys.exit(status)
 
 
+# The unit states a status run read once: (queried, existing unit -> ActiveState, every unit -> ActiveState).
+_SVC_CACHE = None
+
+
+def _svc_cached(unit):
+    """(known, exists, state) from this run's batched read; known is False when it did not cover unit."""
+    if _SVC_CACHE is None:
+        return False, False, ""
+    queried, existing, states = _SVC_CACHE
+    key = unit.removesuffix(".service")
+    if key not in queried:
+        return False, False, ""
+    return True, key in existing, states.get(key, "")
+
+
 def svc_exists(unit):
+    known, exists, _ = _svc_cached(unit)
+    if known:
+        return exists
     return systemctl("cat", unit, quiet=True)[0] == 0
 
 
@@ -593,6 +611,9 @@ def svc_active(unit):
 
 
 def svc_state(unit):
+    known, _exists, state = _svc_cached(unit)
+    if known:
+        return state
     return systemctl("is-active", unit, capture=True, quiet=True)[1].rstrip("\n")
 
 
@@ -1319,22 +1340,62 @@ def _route_mode_label(mode):
     return ROUTE_MODE_LABELS.get(mode, "Unknown")
 
 
-def _unit_states(units):
-    """unit -> ActiveState for the units that exist, in one systemctl call."""
+def _unit_states_read(units):
+    """(unit -> ActiveState for existing units, unit -> ActiveState for each asked) from one systemctl call.
+
+    None when the call fails or prints nothing usable: unread, not every unit gone.
+    """
     if not units:
-        return {}
+        return {}, {}
     status, out = systemctl("show", "--property=Id,LoadState,ActiveState", "--", *units, capture=True, quiet=True)
     if status:
-        return {}  # unread, as when it prints nothing: the front ends show it as unavailable
+        return None
     # By Id, not position: a block skipped or out of order must not shift states onto other units.
     names = {**{f"{u}.service": u for u in units}, **{u: u for u in units}}
-    states = {}
+    existing, states = {}, {}
     for block in (out or "").strip().split("\n\n"):
         props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         unit = names.get(props.get("Id", ""))
-        if unit and props.get("LoadState") not in (None, "not-found"):
-            states[unit] = props.get("ActiveState", "unknown")
-    return states
+        if not unit:
+            continue
+        state = props.get("ActiveState", "unknown")
+        key = unit.removesuffix(".service")
+        states[key] = state
+        if props.get("LoadState") not in (None, "not-found"):
+            existing[key] = state
+    return (existing, states) if states else None
+
+
+def _unit_states(units):
+    """unit -> ActiveState for the units that exist, in one systemctl call."""
+    if _SVC_CACHE is not None and units:
+        queried, existing, _states = _SVC_CACHE
+        keys = [u.removesuffix(".service") for u in units]
+        if all(k in queried for k in keys):
+            return {k: existing[k] for k in keys if k in existing}
+    read = _unit_states_read(units)
+    return {} if read is None else read[0]
+
+
+@contextlib.contextmanager
+def _batched_units(units):
+    """Reads units' states once for the svc_* calls inside, so a status run makes one systemctl call.
+
+    If that read fails nothing is cached: svc_* then asks systemctl per unit, as before.
+    """
+    global _SVC_CACHE
+    previous = _SVC_CACHE
+    keys = {u.removesuffix(".service") for u in units}
+    if previous is None or not keys <= previous[0]:
+        _SVC_CACHE = None
+        read = _unit_states_read(units)
+        if read is not None:
+            existing, states = read
+            _SVC_CACHE = (keys, existing, states)
+    try:
+        yield
+    finally:
+        _SVC_CACHE = previous
 
 
 SNAPSHOT_UNITS = {
@@ -1457,7 +1518,8 @@ def _status_tab(tab_id=""):
     tab = next((t for t in model.TABS if t.id == tab_id), None)
     if tab is None:
         usage(f"status --tab <{'|'.join(t.id for t in model.TABS)}>")
-    print(json.dumps(model.load_tab(tab, model._read_states())))
+    with _batched_units(_snapshot_units()):
+        print(json.dumps(model.load_tab(tab, model._read_states())))
 
 
 # --- dbus-api: raw outbound fields (keep this hunk small) ---------------------
@@ -1553,6 +1615,11 @@ def _status_zapret():
 
 
 def cmd_status(*args):
+    with _batched_units(_snapshot_units()):
+        _cmd_status(*args)
+
+
+def _cmd_status(*args):
     if args[:1] == ("--json",):
         _status_json()
         return
