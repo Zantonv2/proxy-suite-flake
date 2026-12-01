@@ -248,24 +248,30 @@ _proxy_suite_fetch_subscription() {
 }
 
 # Every runtime subscription, as "<tag>\t<url file>" lines. Checked again here, as the spool
-# is group-writable: a declared subscription's name would take over its cache.
+# is group-writable. An invalid name or a collision with a declared subscription is an error,
+# not something to ignore silently: ignoring it would let a spool file shadow a declared
+# subscription's cache (or quietly never load). Callers capture the output and exit on
+# failure; proxy-ctl refuses the same names when the entry is added.
 _proxy_suite_runtime_subscriptions() {
-  local f tag declared
+  local f tag declared failed=0
   [ -d "$RUNTIME_SUBS_DIR" ] || return 0
   for f in "$RUNTIME_SUBS_DIR"/*.url; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     tag="${f##*/}"
     tag="${tag%.url}"
     if [[ ! $tag =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || $tag == proxy-suite-* ]]; then
-      echo "proxy-suite: warning: ignoring a runtime subscription whose name is not a valid tag" >&2
+      echo "proxy-suite: runtime subscription '${tag}': not a valid tag" >&2
+      failed=1
       continue
     fi
     for declared in @declaredTags@; do
       if [ "$tag" = "$declared" ]; then
-        echo "proxy-suite: warning: ignoring runtime subscription '$tag': a declared one has that name" >&2
+        echo "proxy-suite: runtime subscription '$tag' collides with the declared subscription '$declared'; remove it (proxy-ctl proxy subs rm $tag)" >&2
+        failed=1
         continue 2
       fi
     done
     printf '%s\t%s\n' "$tag" "$f"
   done
+  return "$failed"
 }

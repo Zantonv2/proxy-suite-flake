@@ -1,11 +1,14 @@
 mkdir obd
 export RUNTIME_DIR="$PWD" OUTBOUND_SOURCES_JSON='{}'
-# No group here: `g` names members that are not running, so it blocks, with a warning.
+# No group here: `g` names members that are not running. An empty group is now a build
+# error, not a silent "block": the start refuses the config and writes the reason for Status.
 export OUTBOUNDS_JSON='[{"tag":"x"}]'
-@grouped@ 2> err
+! @grouped@ 2> err
 grep -q "group 'g': member 'b' is not available" err
 grep -q "group 'g' has no available member" err
-jq -e '.top == ["x", "g"] and .groups.g.members == ["block"]' outbounds.json > /dev/null
+grep -q "blackhole" err
+[ ! -e outbounds.json ] || { echo "a refused group wrote an inventory" >&2; exit 1; }
+jq -e '.errors | any(test("blackhole"))' start-errors.json > /dev/null
 
 # With its members: they leave the top level, the group takes their place and order.
 export OUTBOUNDS_JSON='[{"tag":"x"},{"tag":"a"},{"tag":"b"}]'

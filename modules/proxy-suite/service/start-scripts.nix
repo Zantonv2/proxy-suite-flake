@@ -26,6 +26,7 @@ let
     xray
     backendBin
     routeModeStateFile
+    routeModeLastGoodFile
     routeModeRulesFile
     xrayLoglevelFile
     runtimeProxychainsConfig
@@ -114,8 +115,13 @@ let
     );
 
   routeModeCaseBlock = ''
+    # /run holds the live mode; /var/lib holds the last one that proved itself before a
+    # reboot (setRouteModeScript). The fallback runs when /run was cleared and no switch has
+    # happened yet, so the last-good mode survives a reboot.
     if [ -r "$ROUTE_MODE_STATE_FILE" ]; then
       ROUTE_MODE="$(tr -d '\r\n[:space:]' < "$ROUTE_MODE_STATE_FILE" 2>/dev/null || true)"
+    elif [ -r "$ROUTE_MODE_LAST_GOOD_FILE" ]; then
+      ROUTE_MODE="$(tr -d '\r\n[:space:]' < "$ROUTE_MODE_LAST_GOOD_FILE" 2>/dev/null || true)"
     fi
     case "$ROUTE_MODE" in${lib.concatMapStrings (arm: "\n" + mkRouteModeArm arm) routeModeArms}
       *)
@@ -204,6 +210,7 @@ let
       set -euo pipefail
       RUNTIME_DIR="${runtimeDir}"
       ROUTE_MODE_STATE_FILE="${routeModeStateFile}"
+      ROUTE_MODE_LAST_GOOD_FILE="${routeModeLastGoodFile}"
       BACKEND_JQ_FILTER=${lib.escapeShellArg backendJqFilterFile}
       # debug.logLevel; empty keeps each config's own "warning".
       XRAY_LOGLEVEL=${lib.escapeShellArg (lib.optionalString (xrayLogLevel != "warning") xrayLogLevel)}
@@ -518,7 +525,10 @@ let
         --argjson host_addresses "$HOST_ADDRESSES_JSON" \
         "''${MITM_ARGS[@]}" \
         -f "$BACKEND_JQ_FILTER" \
-        "${configFile}" > "$RUNTIME_DIR/config.json")
+        "${configFile}" > "$RUNTIME_DIR/config.json.tmp")
+      # Replace the config only once it rendered whole: a failed build leaves the last one
+      # that started on disk for inspection and for the fallback below, never a truncated one.
+      mv "$RUNTIME_DIR/config.json.tmp" "$RUNTIME_DIR/config.json"
       ${lib.optionalString excludeServiceUserFromTun ''
         # proxy-suite's own daemons (the inbound XRay, replies to its clients included), and
         # OpenSSH's own user, stay out of the TUN; the uid is only known on this host.

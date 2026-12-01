@@ -78,7 +78,7 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
 | ([$tags[], $names[]] | map(select(. as $t | $grouped | index([$t]) | not))
    | sort_by([$priority[.] // 1000000000, ($position[.] // $spots[.] // 1000000000)])) as $top
 
-| (reduce $names[] as $g ({groups: {}, outbounds: [], warnings: []};
+| (reduce $names[] as $g ({groups: {}, outbounds: [], warnings: [], errors: []};
     ($groups[$g]) as $cfg
     | ($members[$g]) as $all
     | [$all[] | select(. as $t | $disabled | index([$t]) | not)] as $usable
@@ -91,20 +91,22 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
                     elif $pinned == "disabled" then ["group '\($g)': pinned member '\($pin)' is disabled; picking automatically"]
                     else [] end)
     | (if $pinned == "unknown" or $pinned == "disabled" then "" else $pinned end) as $pinned
-    # With nothing to pick, the group blocks rather than disappear: rules naming it must not
-    # fall through to direct.
-    | .warnings += (if $usable == [] then ["group '\($g)' has no available member; it blocks until one is"] else [] end)
-    | (if $all == [] then ["block"] else $all end) as $all
-    | (if $usable == [] then ["block"] else $usable end) as $usable
-    # What the selector holds: its default among them, block when every member is disabled.
+    # With no member to pick the group must not compile to "block": that silently blackholes
+    # every rule naming it (an empty us/whitelist after a subscription refresh, say). It is
+    # a build error instead, so the caller keeps the last working config (start-scripts.nix
+    # writes start-errors.json and exits before rendering or exec'ing the new one).
+    | ($usable == []) as $empty
+    | .warnings += (if $empty then ["group '\($g)' has no available member; refusing to build it rather than blocking all its traffic"] else [] end)
+    | .errors += (if $empty then ["group '\($g)' has no available member; not building a config that would blackhole its traffic"] else [] end)
+    # What the selector holds: its default among them.
     | ($all + ($usable - $all)) as $picks
     | ($cfg.interval // (if $cfg.strategy == "urltest" then $interval else "30s" end)) as $every
     # listed: the members the group names itself, which the front ends edit; members adds those
     # its subscriptions and patterns pull in.
-    | .groups[$g] = {strategy: $cfg.strategy, failback: ($cfg.failback != false), interval: $every,
+    | .groups[$g] = {strategy: $cfg.strategy, failback: ($cfg.failback == true), interval: $every,
                      members: $all, listed: [($cfg.outbounds // [])[] | select(. != $g)],
                      pinned: $pinned, runtime: ($cfg.runtime // false)}
-    | .outbounds += [
+    | (if $empty then . else .outbounds += [
         if ($cfg.strategy == "urltest" or ($cfg.strategy == "failover" and ($watched | not))) and $pinned == "" then
           # An unwatched failover is sing-box's urltest too, but a failover must not move for
           # quality: the guard tolerance (proxy.failoverTolerance) dwarfs any real delay
@@ -117,7 +119,7 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
           {type: "selector", tag: $g, outbounds: $picks,
            default: (if $pinned != "" then $pinned else $usable[0] end)}
           + (if $cfg.strategy == "failover" then {interrupt_exist_connections: true} else {} end)
-        end]
+        end] end)
   )) as $built
 
 | {groups: $built.groups,
@@ -127,4 +129,4 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
    warnings: ($resolved.warnings + $unchained.warnings + $built.warnings),
    # The start script drops a runtime group in a loop and tries again; a declared one is fatal.
    loops: $loops,
-   errors: [$loops[] | "group '\(.)' contains itself"]}
+   errors: ([$loops[] | "group '\(.)' contains itself"] + $built.errors)}

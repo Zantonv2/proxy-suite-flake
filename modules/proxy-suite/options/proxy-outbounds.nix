@@ -1,9 +1,8 @@
-{ config, lib, ... }:
+{ lib, ... }:
 
 let
   inherit (lib) mkOption types;
   t = import ./types.nix { inherit lib; };
-  autogroups = import ../autogroups.nix { inherit lib; };
 in
 {
   options.services.proxy-suite.proxy = {
@@ -162,10 +161,12 @@ in
             };
             failback = mkOption {
               type = types.bool;
-              default = true;
+              default = false;
               description = ''
                 With "failover": go back to an earlier member once it has worked three checks in a
-                row. Off: stay on the member it moved to until that one fails.
+                row. Off (the default): stay on the member it moved to until that one fails, so no
+                switch back happens silently. Turn it on to opt in; a deferred failback still waits
+                for the group's active connections to end.
               '';
             };
             interval = mkOption {
@@ -182,18 +183,6 @@ in
         }
       );
       default = { };
-      # proxy.autoGroups (../autogroups.nix): merge the generated home and whitelist groups here,
-      # so everything that reads proxy.groups -- routing rules, assertions, the start script --
-      # sees them. mkAutoGroups leaves a manually declared group of the same name alone, so a
-      # manual group wins; with autoGroups.enable = false it returns { } and this is a no-op.
-      apply =
-        groups:
-        groups
-        // (autogroups.mkAutoGroups {
-          config = config.services.proxy-suite.proxy.autoGroups;
-          subscriptions = config.services.proxy-suite.proxy.subscriptions;
-          groups = groups;
-        }).groups;
       description = ''
         Outbound groups: one tag standing for several outbounds, which picks among them. A group
         works wherever an outbound tag does: routing rules, `detour`, pins, other groups. Its

@@ -36,26 +36,25 @@ let
   # existing rule (AWG's, or another tunnel's) is left alone, and so is the rule on stop:
   # the kernel does not record who added it, AWG's own teardown clears the shared rule, and
   # another tunnel may still depend on it. It matches no packet once nothing sets the mark.
-  proxyMarkBypassUp =
-    pkgs.writeShellScript "proxy-suite-wg-tunnel-bypass" ''
-      set -euo pipefail
-      # ip rule show prints the mark in hex.
-      mark=0x${lib.toHexString mark}
-      present() {
-        ${pkgs.iproute2}/bin/ip "$1" rule show 2>/dev/null \
-          | ${pkgs.gnugrep}/bin/grep -Eq "^${toString bypassRulePriority}:.* fwmark $mark .*lookup main$"
-      }
-      # IPv4 is required: without it a global TUN captures the handshake. IPv6 is
-      # best-effort, and only when the proxy carries IPv6.
-      if ! present -4; then
-        ${pkgs.iproute2}/bin/ip -4 rule add pref ${toString bypassRulePriority} fwmark ${toString mark} lookup main
+  proxyMarkBypassUp = pkgs.writeShellScript "proxy-suite-wg-tunnel-bypass" ''
+    set -euo pipefail
+    # ip rule show prints the mark in hex.
+    mark=0x${lib.toHexString mark}
+    present() {
+      ${pkgs.iproute2}/bin/ip "$1" rule show 2>/dev/null \
+        | ${pkgs.gnugrep}/bin/grep -Eq "^${toString bypassRulePriority}:.* fwmark $mark .*lookup main$"
+    }
+    # IPv4 is required: without it a global TUN captures the handshake. IPv6 is
+    # best-effort, and only when the proxy carries IPv6.
+    if ! present -4; then
+      ${pkgs.iproute2}/bin/ip -4 rule add pref ${toString bypassRulePriority} fwmark ${toString mark} lookup main
+    fi
+    ${lib.optionalString cfg.proxy.ipv6 ''
+      if ! present -6; then
+        ${pkgs.iproute2}/bin/ip -6 rule add pref ${toString bypassRulePriority} fwmark ${toString mark} lookup main 2>/dev/null || true
       fi
-      ${lib.optionalString cfg.proxy.ipv6 ''
-        if ! present -6; then
-          ${pkgs.iproute2}/bin/ip -6 rule add pref ${toString bypassRulePriority} fwmark ${toString mark} lookup main 2>/dev/null || true
-        fi
-      ''}
-    '';
+    ''}
+  '';
   # The tunnel's own listener takes the hop login ($HOP_PASSWORD), from curl's stdin.
   probe = port: url: ''
     printf 'proxy-user = "${derived.constants.hopUser}:%s"\n' "$HOP_PASSWORD" | ${pkgs.curl}/bin/curl -K - -s --noproxy "" \

@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import signal
+import ssl
 import socket
 import stat
 import subprocess
@@ -99,7 +100,9 @@ Changes and secrets need root or the userControl group.
   proxy outbounds rm <tag>               remove a runtime outbound
   proxy outbounds disable|enable <tag>   exclude from automatic use (selection, autoProxy), or undo
   proxy outbounds test [tag...] [--ping] [--delay] [--download]
-                                         test ping, delay, download speed (default: ping, delay)
+                                         test ping (direct TCP/TLS), delay, download (default:
+                                         ping, delay)
+  proxy outbounds boot-ping              one direct latency pass over every server at boot
   proxy outbounds link <tag> [--qr|--json|--config]
                                          its link, QR code, JSON, or client config
   proxy pin [tag] [--in <group>]         always use this outbound (no tag: pick from a menu);
@@ -114,7 +117,7 @@ Changes and secrets need root or the userControl group.
   proxy groups members <tag> set [member...]
                                          exactly these members, in this order
   proxy groups strategy <tag> failover|urltest|selector
-  proxy groups test [tag|all] [--json]   the backend's delay test of every member
+  proxy groups test [tag|all] [--json]   a direct latency test of every member
   proxy priority [list]                  the top level in the order it is picked in
   proxy priority <tag> <n>|up|down|--clear
                                          lower goes first; up/down renumbers the top level
@@ -152,6 +155,9 @@ Changes and secrets need root or the userControl group.
                                          gets entries; --device-info: send the HWID and
                                          system; --interval: refetch this often (default: as
                                          its server asks); --fragment, --mux: as for outbounds
+  proxy subs refresh <tag>               refetch one subscription now
+  proxy subs test <tag>                  fetch it into a temp cache and report JSON;
+                                         changes nothing (D-Bus TestSubscription)
   proxy subs rm <tag>                    remove a runtime subscription
   proxy subs link <tag> [--qr]           its URL
   proxy rulesets [list|update]           rule sets and ASN address lists, and when they were
@@ -926,7 +932,8 @@ COMPLETE = {
             "rm": "remove a runtime outbound",
             "disable": "keep it out of automatic use",
             "enable": "let a disabled outbound back in",
-            "test": "TCP ping, real delay, download speed",
+            "test": "direct ping, real delay, download speed",
+            "boot-ping": "one direct latency pass over every server",
             "link": "its URL, QR code, JSON or client config",
         }
     },
@@ -948,11 +955,12 @@ COMPLETE = {
     "proxy outbounds rm": {"args": lambda: _names(_runtime_tags("outbound"))},
     "proxy outbounds disable": {"args": lambda: {t: d for t, d in _outbound_choices().items() if t not in _outbound_disabled()}},
     "proxy outbounds enable": {"args": lambda: _names(_outbound_disabled())},
+    "proxy outbounds boot-ping": {},
     "proxy outbounds test": {
         "args": _outbound_choices,
         "repeat": True,
         "flags": {
-            "--ping": "TCP connect to each server",
+            "--ping": "direct TCP/TLS probe of each server",
             "--delay": "the backend's URL test through each outbound",
             "--download": "timed download through each outbound",
         },
@@ -1022,6 +1030,8 @@ COMPLETE = {
     },
     "proxy subs link": {"args": lambda: _names(_sub_tags() + _runtime_tags("subscription")), "flags": {"--qr": "print a QR code"}},
     "proxy subs show": {"args": lambda: _names(_sub_tags() + _runtime_tags("subscription")), "flags": {"--json": "machine-readable"}},
+    "proxy subs refresh": {"args": lambda: _names(_sub_tags() + _runtime_tags("subscription"))},
+    "proxy subs test": {"args": lambda: _names(_sub_tags() + _runtime_tags("subscription"))},
     "proxy subs list": {"flags": {"--json": "machine-readable"}},
     "proxy subs add": {
         "flags": {
@@ -1321,17 +1331,31 @@ def _route_mode_default():
     return env("DEFAULT_ROUTE_MODE", "blacklist")
 
 
+def _route_mode_file():
+    """(path, mode) for the live mode: /run first, then the last-good file /var/lib keeps for
+    after a reboot. ("", "") when neither names a valid mode."""
+    for path in (env("ROUTE_MODE_STATE_FILE"), env("ROUTE_MODE_LAST_GOOD_FILE")):
+        if not path:
+            continue
+        try:
+            mode = re.sub(r"\s", "", read_text(path))
+        except OSError:
+            continue
+        if mode in ("default", *ROUTE_MODES):
+            return path, mode
+    return "", ""
+
+
 def _route_mode_effective():
-    mode = ""
-    try:
-        mode = re.sub(r"\s", "", read_text(env("ROUTE_MODE_STATE_FILE")))
-    except OSError:
-        pass
+    _path, mode = _route_mode_file()
     return mode if mode in ROUTE_MODES else _route_mode_default()
 
 
 def _route_mode_current():
-    return _route_mode_effective() if readable(env("ROUTE_MODE_STATE_FILE")) else "default"
+    path, mode = _route_mode_file()
+    if not path:
+        return "default"
+    return mode if mode in ROUTE_MODES else "default"
 
 
 def _route_mode_label(mode):
@@ -1840,6 +1864,8 @@ def cmd_outbounds(verb="list", *args):
         cmd_outbound_enable(*args)
     elif verb == "test":
         cmd_outbounds_test(*args)
+    elif verb == "boot-ping":
+        cmd_outbounds_boot_ping(*args)
     elif verb == "link":
         _outbound_link(*args)
     else:
@@ -2193,14 +2219,20 @@ def _clash_broker_server(path):
 
 # --- proxy outbounds test -----------------------------------------------------
 #
-# ping: a TCP connect to each outbound's server, from this host. delay: the
-# backend's own URL test through the outbound, over the Clash API. download: a
+# ping: a direct probe (TCP, then TLS on a TLS port) of each outbound's server, from this
+# host. delay: the backend's own URL test through the outbound, over the Clash API.
+# download: a
 # timed fetch through the loopback test listener, its selector switched to one
 # outbound at a time. The socks start script writes what each needs next to the
 # inventory: outbound-endpoints.json (servers; root and userControl only) and, on
 # sing-box, outbound-test.json (listener, selector, user tag -> backend tag).
 
 OUTBOUND_TESTS = ("ping", "delay", "download")
+# A direct probe must not be captured by the proxy's own TUN/TProxy: mark the socket with the
+# same fwmark the backend marks its own traffic with (proxy.tproxy.proxyMark). Root may set it;
+# an unprivileged caller cannot, and the result says so instead of pretending it was direct.
+SUSPECT_PING_MS = 10
+TLS_PROBE_PORTS = frozenset({443, 8443, 2053, 2083, 2087, 2096, 8843, 9443})
 TEST_DOWNLOAD_HOST = "speed.cloudflare.com"
 # Cloudflare refuses 100 MB and more; the fetch stops at the time limit anyway.
 TEST_DOWNLOAD_PATH = "/__down?bytes=99000000"
@@ -2211,28 +2243,123 @@ def _runtime_file(name):
     return os.path.join(os.path.dirname(env("OUTBOUND_INVENTORY_FILE", f"{runtime_dir()}/proxy-suite-socks/outbounds.json")), name)
 
 
+def _proxy_mark():
+    try:
+        return int(env("PROXY_MARK", "0") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_private_host(host):
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def _direct_socket(family, kind, proto, timeout):
+    """A socket kept out of the proxy's own TUN/TProxy when we may (SO_MARK, best effort).
+
+    Returns (socket, marked). marked is False when the mark could not be set (not root, or the
+    platform has no SO_MARK); the caller reports it, so a probe the TUN may have captured is
+    never shown as a direct reading.
+    """
+    sock = socket.socket(family, kind, proto)
+    sock.settimeout(timeout)
+    marked = False
+    mark = _proxy_mark()
+    if mark > 0 and hasattr(socket, "SO_MARK"):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+            marked = True
+        except OSError:
+            marked = False
+    return sock, marked
+
+
+def _probe_server(endpoint, timeout=3):
+    """Probe one server directly, never through the proxy.
+
+    A TCP handshake, then a TLS handshake on a TLS port: for a TLS proxy that is the round trip
+    that matters. Returns {"ms", "method", "error", "suspect", "marked"}; method is "tcp",
+    "tls" or "udp". A failure has ms None, never 0. A public reading of SUSPECT_PING_MS or less
+    is flagged suspect: it cannot be a real round trip and must not be shown as a healthy
+    (green) latency. A TLS port that does not complete TLS keeps its TCP figure (method
+    "tcp"): the server is still reachable.
+    """
+    if not isinstance(endpoint, dict):
+        return {"ms": None, "method": "", "error": "no-endpoint", "suspect": False, "marked": False}
+    # QUIC and WireGuard servers have no TCP handshake to time.
+    if endpoint.get("network") == "udp":
+        return {"ms": None, "method": "udp", "error": "udp", "suspect": False, "marked": False}
+    server, port = endpoint.get("server"), endpoint.get("port")
+    if not isinstance(server, str) or not server or not isinstance(port, int):
+        return {"ms": None, "method": "", "error": "no-endpoint", "suspect": False, "marked": False}
+    try:
+        family, kind, proto, _, addr = socket.getaddrinfo(server, port, type=socket.SOCK_STREAM)[0]
+    except (OSError, UnicodeError, TypeError):
+        return {"ms": None, "method": "", "error": "no-dns", "suspect": False, "marked": False}
+    sock, marked = _direct_socket(family, kind, proto, timeout)
+    start = time.monotonic()
+    try:
+        sock.connect(addr)
+    except TimeoutError:
+        sock.close()
+        return {"ms": None, "method": "tcp", "error": "timeout", "suspect": False, "marked": marked}
+    except ConnectionRefusedError:
+        sock.close()
+        return {"ms": None, "method": "tcp", "error": "refused", "suspect": False, "marked": marked}
+    except OSError:
+        sock.close()
+        return {"ms": None, "method": "tcp", "error": "failed", "suspect": False, "marked": marked}
+    # 1 ms is the floor for a real measurement: 0 is reserved for "not known"/failure, so
+    # it can never be shown as a healthy (green) latency.
+    method, ms = "tcp", max(1, round((time.monotonic() - start) * 1000))
+    if port in TLS_PROBE_PORTS:
+        try:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            tls = context.wrap_socket(
+                sock, server_hostname=None if _ip_literal(server) else server
+            )
+            tls.settimeout(timeout)
+            method, ms = "tls", max(1, round((time.monotonic() - start) * 1000))
+            tls.close()
+        except (ssl.SSLError, OSError):
+            # Not a TLS listener: keep the TCP figure, the server is still reachable.
+            try:
+                sock.close()
+            except OSError:
+                pass
+    else:
+        sock.close()
+    suspect = 0 < ms <= SUSPECT_PING_MS and not _is_private_host(addr[0])
+    return {"ms": ms, "method": method, "error": None, "suspect": suspect, "marked": marked}
+
+
 def _test_ping(endpoint, timeout=3):
     if not endpoint:
         return "-"
-    # QUIC and WireGuard servers have no TCP handshake to time.
-    if endpoint.get("network") == "udp":
+    result = _probe_server(endpoint, timeout)
+    if result["error"] == "udp":
         return "udp"
-    try:
-        family, kind, proto, _, addr = socket.getaddrinfo(endpoint["server"], endpoint["port"], type=socket.SOCK_STREAM)[0]
-    except (OSError, UnicodeError, KeyError, TypeError):
-        return "no DNS"
-    with socket.socket(family, kind, proto) as s:
-        s.settimeout(timeout)
-        start = time.monotonic()
-        try:
-            s.connect(addr)
-        except TimeoutError:
-            return "timeout"
-        except ConnectionRefusedError:
-            return "refused"
-        except OSError:
-            return "failed"
-        return f"{(time.monotonic() - start) * 1000:.0f} ms"
+    if result["ms"] is None:
+        return "no DNS" if result["error"] == "no-dns" else (result["error"] or "failed")
+    ms, method = result["ms"], result["method"]
+    suspect = "?" if result["suspect"] else ""
+    if method and method != "tcp":
+        return f"{ms} ms ({method}){suspect}"
+    return f"{ms} ms{suspect}"
 
 
 def _test_delay(backend_tag, url):
@@ -2345,6 +2472,70 @@ def cmd_outbounds_test(*args):
         print((f"  {tag:<{width}}" + "".join(f"{c:<12}" for c in cells)).rstrip(), flush=True)
     for note in notes:
         print(note, file=sys.stderr)
+
+
+def cmd_outbounds_boot_ping(*_args):
+    """One-shot boot latency probe of every server, written next to the inventory.
+
+    Direct probes only (TCP, and TLS on a TLS port; never the backend), bounded concurrency, and it
+    never fails the boot: no runnable server is a log line. A suspect (implausibly fast) or
+    failed reading is left out of the delays file, so Status shows no healthy latency for it.
+    """
+    try:
+        endpoints = read_json(_runtime_file("outbound-endpoints.json"))
+    except (OSError, ValueError):
+        print("proxy-suite: boot ping: no outbound endpoints yet; skipped", file=sys.stderr)
+        return
+    if not isinstance(endpoints, dict):
+        return
+    tags = [tag for tag in endpoints if isinstance(tag, str)]
+    delays: dict[str, int] = {}
+    suspect = failed = 0
+
+    def one(tag):
+        return tag, _probe_server(endpoints.get(tag))
+
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        for tag, result in pool.map(one, tags):
+            if result["ms"] is None:
+                failed += 1
+            elif result["suspect"]:
+                suspect += 1
+            else:
+                delays[tag] = result["ms"]
+
+    target = _runtime_file("outbound-delays.json")
+    try:
+        tmp = f"{target}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(delays, handle, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except OSError as exc:
+        print(f"proxy-suite: boot ping: cannot write the delays ({exc})", file=sys.stderr)
+        return
+    print(
+        f"proxy-suite: boot ping: {len(delays)} of {len(tags)} servers answered"
+        + (f", {suspect} too fast to be real" if suspect else "")
+        + (f", {failed} no answer" if failed else ""),
+        file=sys.stderr,
+    )
+
+
+def _boot_delays():
+    """{tag: ms} from the boot ping, for tags the backend has not tested itself."""
+    try:
+        value = read_json(_runtime_file("outbound-delays.json"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        _s(tag): delay
+        for tag, delay in value.items()
+        if isinstance(delay, int) and not isinstance(delay, bool) and delay > 0
+    }
 
 
 def _outbound_tree(inventory):
@@ -2738,8 +2929,9 @@ def _proxy_delays_from(proxies):
     """{tag: the last delay in ms} from the proxies' own history, for the tags it has tested.
 
     The Clash API keeps one history entry per probe; the last is what the backend measured
-    most recently. A tag with no history, or an entry without an integer delay, is absent
-    rather than 0: 0 is a real answer, and "not known" is not.
+    most recently. A tag with no history, or an entry without a positive integer delay, is
+    absent rather than 0: 0/negative is what the backend reports when it never connected,
+    and a "not known" must not paint green.
     """
     delays = {}
     for name, proxy in proxies.items():
@@ -2748,7 +2940,7 @@ def _proxy_delays_from(proxies):
             continue
         last = history[-1]
         delay = last.get("delay") if isinstance(last, dict) else None
-        if isinstance(delay, int) and not isinstance(delay, bool):
+        if isinstance(delay, int) and not isinstance(delay, bool) and delay > 0:
             delays[_s(name)] = delay
     return delays
 
@@ -3260,33 +3452,47 @@ def _groups_list():
             print(f" {mark} {member}{'  (' + ', '.join(state) + ')' if state else ''}")
 
 
-# The whole `groups test` run is capped: each group is one Clash call, and a caller (the
-# D-Bus daemon behind a panel spinner) must not wait on a backend that stopped answering.
-GROUPS_TEST_BUDGET = 20.0
+def _group_members(name, groups):
+    """Real outbound tags behind a group, nested groups flattened, order kept."""
+    found, seen = [], set()
+    stack = [_s(m) for m in (groups[name].get("members") or [])]
+    while stack:
+        tag = stack.pop(0)
+        if tag in seen:
+            continue
+        seen.add(tag)
+        group = groups.get(tag)
+        if isinstance(group, dict):
+            stack.extend(_s(m) for m in group.get("members") or [])
+        else:
+            found.append(tag)
+    return found
 
 
-def _group_delay(name, url, timeout):
-    """({member: the backend's delay in ms} or None, error) for one group's URL test.
+def _direct_delays(members, endpoints, timeout):
+    """{member: direct ms|null}: a direct probe of each member's server, never the backend.
 
-    Clash's /group/<name>/delay tests every member at once, over the urlTest URL. A
-    member it could not test has no integer delay, so it stays None rather than 0.
+    A failed or suspect (implausibly fast) reading is None, never 0.
     """
-    query = urllib.parse.urlencode({"url": url, "timeout": GROUP_TEST_TIMEOUT_MS})
-    status, body = _clash("GET", f"/group/{urllib.parse.quote(name, safe='')}/delay?{query}", timeout=timeout)
-    if status != 200 or not isinstance(body, dict):
-        return None, {0: "no API", 504: "timeout"}.get(status, "failed")
     delays = {}
-    for member, result in body.items():
-        delay = result.get("delay") if isinstance(result, dict) else None
-        delays[_s(member)] = delay if isinstance(delay, int) and not isinstance(delay, bool) else None
-    return delays, None
+
+    def one(tag):
+        result = _probe_server(endpoints.get(tag), timeout)
+        return tag, result["ms"] if result["ms"] is not None and not result["suspect"] else None
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for tag, ms in pool.map(one, members):
+            delays[tag] = ms
+    return delays
 
 
 def cmd_groups_test(*args):
-    """Test every member of one group (or all): the backend's own URL test.
+    """Test every member of one group (or all) directly: the server's own latency.
 
-    --json prints the payload the D-Bus TestGroups method reads: the number of members
-    tested and, per group, each member's delay in ms (null when the backend has none).
+    Direct probes only, never the backend: the result is the network path to each server,
+    not what the proxy measures through it. --json prints the payload the D-Bus TestGroups
+    method reads: the number of members tested and, per group, each member's direct delay in
+    ms (null when it did not answer, or the reading is suspect).
     """
     flags = [a for a in args if a.startswith("-")]
     for flag in flags:
@@ -3304,20 +3510,18 @@ def cmd_groups_test(*args):
     for name in names:
         if name not in groups:
             die(f"Unknown group: {name}")
-    url = _s(_outbound_inventory().get("url") or URL_TEST_DEFAULT)
-    deadline = time.monotonic() + GROUPS_TEST_BUDGET
+    try:
+        endpoints = read_json(_runtime_file("outbound-endpoints.json"))
+    except (OSError, ValueError):
+        endpoints = {}
+    if not isinstance(endpoints, dict):
+        endpoints = {}
+    timeout = GROUP_TEST_TIMEOUT_MS / 1000 + 3
     tested, results = 0, {}
     for name in names:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            results[name] = {"error": "budget"}
-            continue
-        delays, error = _group_delay(name, url, min(GROUP_TEST_TIMEOUT_MS / 1000 + 3, remaining))
-        if delays is None:
-            results[name] = {"error": error}
-            continue
-        results[name] = {"delays": delays}
-        tested += len(delays)
+        members = _group_members(name, groups)
+        results[name] = {"delays": _direct_delays(members, endpoints, timeout)}
+        tested += len(members)
     if "--json" in flags:
         print(json.dumps({"tested": tested, "groups": results}, ensure_ascii=False))
         return
@@ -3718,7 +3922,7 @@ def _runtime_entry_add(kind, *args, detour="", container="", awg_kind="", sub_op
         if tweaks:
             die("--fragment and --mux apply to a proxy link, not an AmneziaWG config.")
         _awg_outbound_add(tag, url, detour, container, awg_kind)
-        return
+        return tag
     if container:
         die("--container only applies to an AmneziaWG vpn:// link.")
     if awg_kind:
@@ -3774,6 +3978,7 @@ def _runtime_entry_add(kind, *args, detour="", container="", awg_kind="", sub_op
             denied(path, "write")
     _runtime_reload()
     _runtime_entry_verify(kind, tag)
+    return tag
 
 
 def cmd_outbound_chain(tag="", hop="", new_tag="", *_):
@@ -4226,8 +4431,15 @@ def _subscription_show(tag="", *args):
 
 
 def _subscription_add(*args):
-    """`subs add [tag] <url|-> [--ua <ua>]... [--device-info] [--interval <span>]`."""
+    """`subs add [tag] <url|-> [--ua <ua>]... [--device-info] [--interval <span>]`.
+
+    --json: print only {"tag": ...} on stdout, for D-Bus AddSubscription. Everything the
+    add narrates goes to stderr then.
+    """
     args = list(args)
+    as_json = "--json" in args
+    if as_json:
+        args.remove("--json")
     shape = ("proxy subs add [tag] <url|-> [--ua <user-agent>]... [--device-info] [--interval <span>]"
              " [--fragment] [--mux <h2mux|smux|yamux>]")
     agents, device, interval = [], False, None
@@ -4258,7 +4470,59 @@ def _subscription_add(*args):
     options = None
     if agents or device or interval or tweaks:
         options = {"userAgent": agents, "deviceInfo": device, "intervalSeconds": interval, **tweaks}
+    if as_json:
+        with contextlib.redirect_stdout(sys.stderr):
+            tag = _runtime_entry_add("subscription", *args, sub_options=options)
+        print(json.dumps({"tag": tag}, ensure_ascii=False))
+        return
     _runtime_entry_add("subscription", *args, sub_options=options)
+
+
+def _subscription_refresh(tag=""):
+    """`subs refresh <tag>`: refetch one declared or runtime subscription now."""
+    if not tag:
+        usage("proxy subs refresh <tag>")
+    tag = tag.strip()
+    if not tag or "/" in tag or tag in (".", ".."):
+        die(f"Invalid subscription tag '{tag}'.")
+    if tag not in _sub_tags() and tag not in _runtime_tags("subscription"):
+        die(f"No subscription named '{tag}'. See: proxy-ctl proxy subs")
+    if not svc_exists("proxy-suite-subscription-update@.service"):
+        die("The proxy is not enabled in this configuration.")
+    unit = f"proxy-suite-subscription-update@{unit_escape(tag)}.service"
+    if systemctl("start", unit)[0]:
+        die(f"Failed to refresh '{tag}' - see: {journal_hint(unit)}")
+    print(f"Refreshed subscription: {tag}")
+
+
+def _subscription_test(tag=""):
+    """`subs test <tag>`: fetch into a temp cache and report; changes nothing."""
+    if not tag:
+        usage("proxy subs test <tag>")
+    tag = tag.strip()
+    if not tag or "/" in tag or tag in (".", ".."):
+        die(f"Invalid subscription tag '{tag}'.")
+    if tag not in _sub_tags() and tag not in _runtime_tags("subscription"):
+        die(f"No subscription named '{tag}'. See: proxy-ctl proxy subs")
+    script = env("SUBSCRIPTION_UPDATE_SCRIPT")
+    if not script or not os.access(script, os.X_OK):
+        die("Subscription testing is not available in this configuration.")
+    status, out = _run([script, "test", tag], capture=True)
+    payload = None
+    for line in reversed(lines(out or "")):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(candidate, dict):
+            payload = candidate
+            break
+    if payload is None:
+        die(f"Subscription test for '{tag}' produced no result" + (f" (exit {status})" if status else ""))
+    print(json.dumps(payload, ensure_ascii=False))
 
 
 def cmd_subscription(verb="list", *args):
@@ -4268,6 +4532,10 @@ def cmd_subscription(verb="list", *args):
         _subscription_show(*args)
     elif verb == "add":
         _subscription_add(*args)
+    elif verb == "refresh":
+        _subscription_refresh(*args)
+    elif verb == "test":
+        _subscription_test(*args)
     elif verb in ("rm", "remove", "del"):
         _runtime_entry_rm("subscription", *args)
     elif verb == "link":
@@ -4278,7 +4546,7 @@ def cmd_subscription(verb="list", *args):
         must("start", "proxy-suite-subscription-update")
         print("Subscription update triggered. Follow with: proxy-ctl logs proxy-suite-subscription-update")
     else:
-        usage("proxy subs [list|show <tag>|update|add [tag] <url|->|rm <tag>|link <tag>]")
+        usage("proxy subs [list|show <tag>|update|add [tag] <url|->|refresh <tag>|test <tag>|rm <tag>|link <tag>]")
 
 
 RULE_SETS_UNIT = "proxy-suite-rulesets"

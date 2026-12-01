@@ -49,6 +49,9 @@ let
     else
       null;
   routeModeStateFile = "${constants.runtimeDir}/proxy-suite/route-mode";
+  # Last mode that survived a switch (setRouteModeScript writes it only after verification).
+  # The start scripts read it when /run was cleared by a reboot.
+  routeModeLastGoodFile = "${constants.stateDir}/route-mode";
   inherit (constants)
     pinnedOutboundFile
     runtimeOutboundsDir
@@ -82,6 +85,7 @@ let
       localProxyAuthEnabled
       localProxyAuthPasswordSource
       routeModeStateFile
+      routeModeLastGoodFile
       xrayLoglevelFile
       runtimeProxychainsConfig
       xraySidecarRoutingMark
@@ -227,6 +231,7 @@ let
       proxyCfg
       clashApi
       routeModeStateFile
+      routeModeLastGoodFile
       pinnedOutboundFile
       outboundInventoryFile
       runtimeOutboundsDir
@@ -235,10 +240,15 @@ let
       mkSubscriptionFetchBlock
       runtimeSubscriptionsFetchBlock
       jq
+      python3
       ;
+    runtimeDir = constants.runtimeDir;
+    # Root only: an unprivileged mark would fail, and the probe reports that honestly.
+    proxyMark = if constants.privileged then globalTproxy.proxyMark else 0;
   };
   inherit (controlScripts)
     subscriptionUpdateScript
+    bootPingScript
     setRouteModeScript
     pinOutboundScript
     reloadOutboundsScript
@@ -260,11 +270,13 @@ in
     proxyInboundsLinksFile
     proxyInboundsSubscriptionsFile
     routeModeStateFile
+    routeModeLastGoodFile
     setRouteModeScript
     applyRoutingScript
     pinOutboundScript
     reloadOutboundsScript
     subscriptionUpdateScript
+    bootPingScript
     subscriptionTagsFile
     subscriptionCacheDir
     subscriptionMetaDir

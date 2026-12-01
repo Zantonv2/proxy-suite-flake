@@ -169,7 +169,9 @@ Changes and secrets need root or the userControl group.
   proxy outbounds rm <tag>               remove a runtime outbound
   proxy outbounds disable|enable <tag>   exclude from automatic use (selection, autoProxy), or undo
   proxy outbounds test [tag...] [--ping] [--delay] [--download]
-                                         test ping, delay, download speed (default: ping, delay)
+                                         test ping (direct TCP/TLS), delay, download (default:
+                                         ping, delay)
+  proxy outbounds boot-ping              one direct latency pass over every server at boot
   proxy outbounds link <tag> [--qr|--json|--config]
                                          its link, QR code, JSON, or client config
   proxy pin [tag] [--in <group>]         always use this outbound (no tag: pick from a menu);
@@ -184,6 +186,7 @@ Changes and secrets need root or the userControl group.
   proxy groups members <tag> set [member...]
                                          exactly these members, in this order
   proxy groups strategy <tag> failover|urltest|selector
+  proxy groups test [tag|all] [--json]   the backend's delay test of every member
   proxy priority [list]                  the top level in the order it is picked in
   proxy priority <tag> <n>|up|down|--clear
                                          lower goes first; up/down renumbers the top level
@@ -221,6 +224,9 @@ Changes and secrets need root or the userControl group.
                                          gets entries; --device-info: send the HWID and
                                          system; --interval: refetch this often (default: as
                                          its server asks); --fragment, --mux: as for outbounds
+  proxy subs refresh <tag>               refetch one subscription now
+  proxy subs test <tag>                  fetch it into a temp cache and report JSON;
+                                         changes nothing (D-Bus TestSubscription)
   proxy subs rm <tag>                    remove a runtime subscription
   proxy subs link <tag> [--qr]           its URL
   proxy rulesets [list|update]           rule sets and ASN address lists, and when they were

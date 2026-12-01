@@ -916,7 +916,7 @@ let
             fi
             if ! GROUP_JSON=$(_proxy_suite_read_source "$GROUP_FILE" | ${jq} -ce '
               {outbounds: (.outbounds // []), subscriptions: (.subscriptions // []), match: (.match // []),
-               strategy: (.strategy // "failover"), failback: (.failback != false), interval: (.interval // null),
+               strategy: (.strategy // "failover"), failback: (.failback == true), interval: (.interval // null),
                runtime: true}
               | select(.strategy | IN("failover", "urltest", "selector"))
               | select([.outbounds, .subscriptions, .match] | all(type == "array" and all(type == "string")))
@@ -995,8 +995,16 @@ let
       ${jq} -r '.warnings[] | "proxy-suite: warning: " + .' <<< "$GROUPS_RESULT" >&2
       if ${jq} -e '.errors != []' <<< "$GROUPS_RESULT" >/dev/null; then
         ${jq} -r '.errors[] | "proxy-suite: " + .' <<< "$GROUPS_RESULT" >&2
+        # The config is rendered later, so the running config.json (and the last one that
+        # started) stays where it is: no invalid group config is ever exec'd. The file is
+        # what proxy-suite-dbus puts in Status.warnings, so the front ends can say why the
+        # switch was refused instead of showing a silently blocked group.
+        (umask 022 && printf '%s\n' "$GROUPS_RESULT" \
+          | ${jq} -c '{errors: .errors, warnings: .warnings}' > "$RUNTIME_DIR/start-errors.json") || true
+        chmod 644 "$RUNTIME_DIR/start-errors.json" 2>/dev/null || true
         exit 1
       fi
+      rm -f "$RUNTIME_DIR/start-errors.json"
       GROUP_TAGS_JSON=$(${jq} -c '.groups | keys_unsorted' <<< "$GROUPS_RESULT")
       GROUPS_INFO_JSON=$(${jq} -c '.groups' <<< "$GROUPS_RESULT")
       TOP_TAGS_JSON=$(${jq} -c '.top' <<< "$GROUPS_RESULT")

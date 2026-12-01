@@ -52,6 +52,9 @@ in
     (rm "proxy.routing.enableRuDirect" "Use services.proxy-suite.proxy.routing.directRu.")
     (rm "proxy.tun.autostart" ''Use services.proxy-suite.proxy.autostart = "tun".'')
     (rm "proxy.tproxy.autostart" ''Use services.proxy-suite.proxy.autostart = "tproxy".'')
+    # The generated HOME/WHITELIST pools are gone: pick a server directly, or declare a
+    # proxy.groups.<name> of your own (a wrapper may still target one, e.g. whitelist).
+    (rm "proxy.autoGroups" "Auto groups are gone: declare services.proxy-suite.proxy.groups.<name> explicitly and pick a member.")
 
     # zapret. Both engines now spell their lists the same way.
     (rm "zapret.syncDirectRouting" "Use services.proxy-suite.zapret.directSync.enable.")

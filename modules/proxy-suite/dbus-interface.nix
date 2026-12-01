@@ -8,7 +8,7 @@
 # Where the pieces come from:
 #   - Status:    proxy-ctl status --json
 #   - Outbounds: proxy-ctl status --tab outbounds, plus the socks/TUN/per-app inventories
-#   - Test:      TCP connect to /run/proxy-suite-*/outbound-endpoints.json (no Clash API)
+#   - Test:      direct TCP/TLS probe of /run/proxy-suite-*/outbound-endpoints.json (no Clash API)
 #   - Pin:       proxy-ctl proxy pin <tag> [--in <group>]; D-Bus takes (tag, group)
 #   - SetMode:   proxy-suite-route-mode@<mode>.service
 #   - Set*:      proxy-suite-socks / proxy-suite-tun / proxy-suite-zapret units
@@ -67,6 +67,10 @@ let
 
   environment = {
     PROXY_SUITE_RUNTIME_DIR = cfg.host.runtimeDir;
+    PROXY_SUITE_STATE_DIR = cfg.host.stateDir;
+    # proxy.tproxy.proxyMark: Test marks its direct probes with it (root only), so a local
+    # TProxy/AWG/WARP rule keeps them out of the proxy.
+    PROXY_MARK = toString cfg.proxy.tproxy.proxyMark;
     PROXY_SUITE_DBUS_BUS = s.bus;
     PROXY_SUITE_DBUS_NAME = s.busName;
     PROXY_SUITE_DBUS_OBJECT_PATH = s.objectPath;
@@ -119,7 +123,7 @@ in
 
         Read-only calls need no privileges; Pin and SetMode require root or the routing
         userControl scope, the Set* switches the services scope, and Test any userControl
-        group. Test is a TCP ping from outbound-endpoints.json, not a Clash API call.
+        group. Test is a direct TCP/TLS probe from outbound-endpoints.json, not a Clash API call.
         See docs/dbus-draft.md.
       '';
     };
@@ -190,8 +194,9 @@ in
       type = types.ints.between 100 120000;
       default = 3000;
       description = ''
-        Timeout for one TCP-connect test, in milliseconds. Matches proxy-ctl proxy
-        outbounds test --ping; there is no URL-delay probe.
+        Timeout for one direct-probe test (the TCP handshake, and the TLS handshake when the
+        port speaks TLS), in milliseconds. Matches proxy-ctl proxy outbounds test --ping;
+        there is no URL-delay probe.
       '';
     };
 
@@ -262,9 +267,11 @@ in
           }
           // lib.optionalAttrs (s.bus == "system") {
             User = "root";
-            # Root without capabilities still owns the disks' device nodes; this needs
-            # none: reads, D-Bus and TCP connects.
-            CapabilityBoundingSet = [ "" ];
+            # CAP_NET_ADMIN is the one capability Test needs: SO_MARK on its probe sockets,
+            # so a local TProxy/AWG/WARP rule keeps the direct probe out of the proxy. It
+            # reads runtime files, talks D-Bus and opens the servers' TCP connections;
+            # nothing else.
+            CapabilityBoundingSet = [ "CAP_NET_ADMIN" ];
           };
         };
 

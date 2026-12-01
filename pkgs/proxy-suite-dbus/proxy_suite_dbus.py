@@ -2,7 +2,7 @@
 
 Serves the fixed interface io.github.FUFSoB.ProxySuite on the system bus (root) or
 the session bus. The daemon owns only cached snapshots: StatusJson and
-OutboundsJson come from proxy-ctl and the runtime inventories, Test is a TCP connect
+OutboundsJson come from proxy-ctl and the runtime inventories, Test is a direct probe
 to the servers in outbound-endpoints.json, and the setters drive systemd. It never
 talks to the Clash API, never forwards a proxy credential, and never lets a caller
 supply a host or URL to dial.
@@ -14,12 +14,14 @@ is not needed, so the daemon has no GLib/GTK closure.
 import argparse
 import asyncio
 import grp
+import ipaddress
 import json
 import logging
 import os
 import pwd
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -49,6 +51,7 @@ SCHEMA_VERSION = 1
 MODES = ("default", "whitelist", "blacklist", "all-proxy", "all-bypass")
 SCOPE_ROUTING = "routing"
 SCOPE_SERVICES = "services"
+SCOPE_OUTBOUNDS = "outbounds"
 
 INVENTORY_KEYS = (
     "tags",
@@ -78,8 +81,9 @@ ERROR_UNAVAILABLE = "org.freedesktop.DBus.Error.Unavailable"
 WRITE_TIMEOUT = 15.0
 # One confirmation read after a successful write, short enough not to compound the wait.
 CONFIRM_TIMEOUT = 3.0
-# TestGroups runs proxy-ctl, which caps its own run (GROUPS_TEST_BUDGET); this is the hard
-# stop above that, so a stuck backend still ends the call the panel is spinning on.
+# TestGroups runs proxy-ctl, which probes each member directly within its own per-server
+# timeout; this is the hard stop above that, so a stuck backend still ends the call the
+# panel is spinning on.
 TEST_GROUPS_TIMEOUT = 30.0
 
 # The marks proxy_model.outbound_rows() gives the front ends: pinned, selected, disabled.
@@ -121,6 +125,9 @@ METHOD_SIGNATURES = {
     "SetProxy": "b",
     "SetZapret": "b",
     "SetUnit": "sb",
+    "AddSubscription": "s",
+    "RefreshSubscription": "s",
+    "TestSubscription": "s",
 }
 
 
@@ -252,6 +259,11 @@ class Config:
     test_timeout_ms: int = 3000
     include_tun: bool = True
     runtime_dir: str = "/run"
+    # The persistent half: the last-good route mode lives here (read_route_mode fallback).
+    state_dir: str = "/var/lib/proxy-suite"
+    # proxy.tproxy.proxyMark: Test marks its probe sockets with it so a local TProxy/AWG/WARP
+    # rule keeps the probe out of the proxy. 0: leave the sockets unmarked (and say so).
+    proxy_mark: int = 0
     proxy_ctl: str = "proxy-ctl"
     systemctl: str = "systemctl"
     service_manager: str = "systemd"
@@ -292,6 +304,14 @@ def config_from_args(args: argparse.Namespace) -> Config:
         test_timeout_ms=max(100, min(args.timeout_ms, 120000)),
         include_tun=not args.no_tun,
         runtime_dir=args.runtime_dir,
+        # A systemd specifier ("%S") is not expanded in an environment value; the daemon
+        # only needs a readable path, so fall back to the NixOS default.
+        state_dir=(
+            args.state_dir
+            if args.state_dir and "%" not in args.state_dir
+            else "/var/lib/proxy-suite"
+        ),
+        proxy_mark=max(0, args.proxy_mark),
         proxy_ctl=args.proxy_ctl,
         systemctl=args.systemctl,
         service_manager=args.service_manager,
@@ -385,13 +405,20 @@ def read_endpoints(config: Config) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def read_route_mode(config: Config) -> str:
-    path = os.path.join(_path(config, "proxy-suite"), "route-mode")
-    try:
-        with open(path, encoding="utf-8") as handle:
-            mode = handle.read().strip()
-    except OSError:
-        return ""
-    return mode if mode in MODES else ""
+    # /run first, then the last-good mode proxy-suite-route-mode@ keeps under /var/lib for
+    # after a reboot (the same fallback proxy-ctl uses).
+    for path in (
+        os.path.join(_path(config, "proxy-suite"), "route-mode"),
+        os.path.join(config.state_dir, "route-mode"),
+    ):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                mode = handle.read().strip()
+        except OSError:
+            continue
+        if mode in MODES:
+            return mode
+    return ""
 
 
 def _as_string_list(value: Any) -> list[str]:
@@ -603,6 +630,37 @@ def fallback_rows(inventory: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def read_start_errors(config: Config) -> list[dict[str, str]]:
+    """Warnings a start script left when it refused a config (start-errors.json).
+
+    The route-mode switch and every restart read this: an empty group is a build error,
+    never a silent "block", and Status carries the reason to the front ends.
+    """
+    result: list[dict[str, str]] = []
+    names = ["proxy-suite-socks"]
+    if config.include_tun:
+        names.extend(["proxy-suite-tun", "proxy-suite-per-app-tun"])
+    for name in names:
+        if name not in INVENTORY_NAMES and name != "proxy-suite-socks":
+            continue
+        path = os.path.join(_path(config, name), "start-errors.json")
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        for level, key in (("error", "errors"), ("warning", "warnings")):
+            messages = value.get(key)
+            if not isinstance(messages, list):
+                continue
+            for message in messages:
+                if isinstance(message, str) and message:
+                    result.append({"source": name, "level": level, "message": message})
+    return result
+
+
 def build_status(config: Config) -> dict[str, Any]:
     out, error = run_proxy_ctl(config, ["status", "--json"])
     status: Any = None
@@ -621,6 +679,8 @@ def build_status(config: Config) -> dict[str, Any]:
     }
     if error is not None:
         payload["error"] = error
+    if start_warnings := read_start_errors(config):
+        payload["warnings"] = start_warnings
     return payload
 
 
@@ -786,37 +846,118 @@ def build_capabilities(config: Config) -> list[str]:
     return sorted(set(caps))
 
 
-# --- Test: TCP connect only --------------------------------------------------
+# --- Test: direct probe (never through the proxy) ----------------------------
+#
+# A TCP handshake first; where the port speaks TLS, a TLS handshake, a round trip a plain
+# connect does not show. The socket carries proxy.tproxy.proxyMark (root only) so a local
+# TProxy/AWG/WARP rule keeps it out of the proxy; an unmarked probe is reported as such,
+# never passed off as direct.
+
+SUSPECT_PING_MS = 10
+TLS_PROBE_PORTS = frozenset({443, 8443, 2053, 2083, 2087, 2096, 8843, 9443})
 
 
-def ping_endpoint(endpoint: Any, timeout: float) -> tuple[int | None, str | None]:
-    """(pingMs, error) for one endpoint: a TCP connect, never a URL fetch."""
+def _ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _private_host(host: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def ping_endpoint(endpoint: Any, timeout: float, mark: int = 0) -> dict[str, Any]:
+    """Direct probe of one endpoint -> {pingMs, rawMs, method, suspect, marked, error}.
+
+    A TCP handshake, then a TLS handshake on a TLS port. pingMs is None for a failure or a
+    suspect reading; rawMs keeps the measured value then. A failure is never 0. A public
+    reading of SUSPECT_PING_MS or less cannot be real: it is flagged suspect and pingMs stays
+    None so it is not shown as a healthy (green) latency. A TLS port that does not complete
+    TLS keeps its TCP figure (method "tcp"): the server is still reachable.
+    """
+    result: dict[str, Any] = {
+        "pingMs": None,
+        "rawMs": None,
+        "method": "",
+        "suspect": False,
+        "marked": False,
+        "error": None,
+    }
     if not isinstance(endpoint, dict):
-        return None, "no-endpoint"
+        result["error"] = "no-endpoint"
+        return result
     if endpoint.get("network") == "udp":
-        return None, "udp"
+        result.update(method="udp", error="udp")
+        return result
     server = endpoint.get("server")
     port = endpoint.get("port")
     if not isinstance(server, str) or not server or not isinstance(port, int):
-        return None, "no-endpoint"
+        result["error"] = "no-endpoint"
+        return result
     try:
         family, kind, proto, _, addr = socket.getaddrinfo(
             server, port, type=socket.SOCK_STREAM
         )[0]
     except (OSError, UnicodeError, TypeError):
-        return None, "no-dns"
-    with socket.socket(family, kind, proto) as sock:
-        sock.settimeout(timeout)
-        start = time.monotonic()
+        result["error"] = "no-dns"
+        return result
+    sock = socket.socket(family, kind, proto)
+    sock.settimeout(timeout)
+    marked = False
+    if mark > 0 and hasattr(socket, "SO_MARK"):
         try:
-            sock.connect(addr)
-        except TimeoutError:
-            return None, "timeout"
-        except ConnectionRefusedError:
-            return None, "refused"
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+            marked = True
         except OSError:
-            return None, "failed"
-    return round((time.monotonic() - start) * 1000), None
+            marked = False
+    result["marked"] = marked
+    start = time.monotonic()
+    try:
+        sock.connect(addr)
+    except TimeoutError:
+        sock.close()
+        result["error"] = "timeout"
+        return result
+    except ConnectionRefusedError:
+        sock.close()
+        result["error"] = "refused"
+        return result
+    except OSError:
+        sock.close()
+        result["error"] = "failed"
+        return result
+    # 1 ms is the floor for a real measurement: 0 is reserved for "not known"/failure, so
+    # it can never be shown as a healthy (green) latency.
+    method, ms = "tcp", max(1, round((time.monotonic() - start) * 1000))
+    if port in TLS_PROBE_PORTS:
+        try:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            tls = context.wrap_socket(
+                sock, server_hostname=None if _ip_literal(server) else server
+            )
+            tls.settimeout(timeout)
+            method, ms = "tls", max(1, round((time.monotonic() - start) * 1000))
+            tls.close()
+        except (ssl.SSLError, OSError):
+            # Not a TLS listener: keep the TCP figure, the server is still reachable.
+            try:
+                sock.close()
+            except OSError:
+                pass
+    else:
+        sock.close()
+    suspect = 0 < ms <= SUSPECT_PING_MS and not _private_host(addr[0])
+    result.update(method=method, rawMs=ms, suspect=suspect, pingMs=None if suspect else ms)
+    return result
 
 
 def build_test(
@@ -845,24 +986,39 @@ def build_test(
     timeout_ms = config.test_timeout_ms
     if endpoints is None:
         results = {
-            tag: {"pingMs": None, "delayMs": None, "error": "endpoints-unavailable"}
+            tag: {
+                "pingMs": None,
+                "rawMs": None,
+                "method": "",
+                "suspect": False,
+                "marked": False,
+                "delayMs": None,
+                "error": "endpoints-unavailable",
+            }
             for tag in requested
         }
         source, degraded = "unavailable", True
     else:
         timeout = timeout_ms / 1000.0
 
-        def one(tag: str) -> tuple[str, tuple[int | None, str | None]]:
+        def one(tag: str) -> tuple[str, dict[str, Any]]:
             if tag in groups:
-                return tag, (None, "is-a-group")
-            return tag, ping_endpoint(endpoints.get(tag), timeout)
+                return tag, {
+                    "pingMs": None,
+                    "rawMs": None,
+                    "method": "",
+                    "suspect": False,
+                    "marked": False,
+                    "error": "is-a-group",
+                }
+            return tag, ping_endpoint(endpoints.get(tag), timeout, config.proxy_mark)
 
         with ThreadPoolExecutor(max_workers=16) as pool:
             results = {
-                tag: {"pingMs": ping, "delayMs": None, "error": error}
-                for tag, (ping, error) in pool.map(one, requested)
+                tag: {**probe, "delayMs": None}
+                for tag, probe in pool.map(one, requested)
             }
-        source, degraded = "tcp-ping", False
+        source, degraded = "direct-probe", False
     return {
         "schemaVersion": config.schema_version,
         "generatedAt": now(),
@@ -967,6 +1123,86 @@ def test_groups_sync(config: Config, scope: str) -> int:
     if not isinstance(tested, int) or isinstance(tested, bool) or tested < 0:
         raise Failed("proxy-ctl did not say how many members it tested")
     return tested
+
+
+SUBSCRIPTION_ADD_TIMEOUT = 120.0
+SUBSCRIPTION_TEST_TIMEOUT = 120.0
+
+
+def _validate_subscription_tag(tag: str) -> str:
+    if not isinstance(tag, str) or not tag.strip():
+        raise InvalidArgs("a subscription tag is required")
+    tag = tag.strip()
+    if len(tag) > 128 or "/" in tag or tag in (".", "..") or any(c.isspace() for c in tag):
+        raise InvalidArgs(f"invalid subscription tag '{tag}'")
+    return tag
+
+
+def add_subscription_sync(config: Config, url: str) -> str:
+    """Add a runtime subscription through proxy-ctl and return the tag it got."""
+    if not isinstance(url, str) or not url.strip():
+        raise InvalidArgs("a subscription URL is required")
+    url = url.strip()
+    if url.startswith("-"):
+        raise InvalidArgs("a subscription URL cannot start with '-'")
+    out, error = run_proxy_ctl(
+        config, ["proxy", "subs", "add", "--json", url], timeout=SUBSCRIPTION_ADD_TIMEOUT
+    )
+    if error is not None:
+        lowered = error.lower()
+        if "must be an https://" in lowered or "already exists" in lowered or "declared" in lowered:
+            raise InvalidArgs(error)
+        raise Failed(error)
+    # --json prints one object, but a wrapper or systemctl may add a line: take the last
+    # JSON object that names a tag instead of failing on stray output.
+    tag = None
+    for line in reversed((out or "").splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            candidate = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(candidate, dict) and isinstance(candidate.get("tag"), str):
+            tag = candidate["tag"]
+            break
+    if not isinstance(tag, str) or not tag:
+        raise Failed("proxy-ctl added the subscription but did not name its tag")
+    return tag
+
+
+def refresh_subscription_sync(config: Config, tag: str) -> None:
+    tag = _validate_subscription_tag(tag)
+    _out, error = run_proxy_ctl(
+        config, ["proxy", "subs", "refresh", tag], timeout=SUBSCRIPTION_ADD_TIMEOUT
+    )
+    if error is not None:
+        lowered = error.lower()
+        if "no subscription named" in lowered or "invalid subscription tag" in lowered:
+            raise InvalidArgs(error)
+        if "not enabled" in lowered:
+            raise Unavailable(error)
+        raise Failed(error)
+
+
+def test_subscription_sync(config: Config, tag: str) -> str:
+    """Fetch one subscription into a temp cache and return the JSON verdict."""
+    tag = _validate_subscription_tag(tag)
+    out, error = run_proxy_ctl(
+        config, ["proxy", "subs", "test", tag], timeout=SUBSCRIPTION_TEST_TIMEOUT
+    )
+    if error is not None:
+        lowered = error.lower()
+        if "no subscription named" in lowered or "invalid subscription tag" in lowered:
+            raise InvalidArgs(error)
+        if "not available" in lowered or "not enabled" in lowered:
+            raise Unavailable(error)
+        raise Failed(error)
+    payload = decode_json(out or "")
+    if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
+        raise Failed("proxy-ctl returned no subscription test result")
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _set_unit_sync(config: Config, unit: str, enabled: bool) -> bool:
@@ -1267,6 +1503,18 @@ class ProxySuiteInterface(ServiceInterface):
     def SetUnit(self, unit: SIG_S, enabled: SIG_B):
         raise RuntimeError("SetUnit is dispatched by Server")
 
+    @method()
+    def AddSubscription(self, url: SIG_S) -> SIG_S:
+        raise RuntimeError("AddSubscription is dispatched by Server")
+
+    @method()
+    def RefreshSubscription(self, tag: SIG_S):
+        raise RuntimeError("RefreshSubscription is dispatched by Server")
+
+    @method()
+    def TestSubscription(self, tag: SIG_S) -> SIG_S:
+        raise RuntimeError("TestSubscription is dispatched by Server")
+
 
 class Server:
     """Cached snapshots, change detection and argument dispatch."""
@@ -1390,6 +1638,10 @@ class Server:
                 authorize(self.cfg, uid, "member")
             elif msg.member in ("Pin", "SetMode"):
                 authorize(self.cfg, uid, SCOPE_ROUTING)
+            elif msg.member == "TestSubscription":
+                authorize(self.cfg, uid, "member")
+            elif msg.member in ("AddSubscription", "RefreshSubscription"):
+                authorize(self.cfg, uid, SCOPE_OUTBOUNDS)
             else:
                 authorize(self.cfg, uid, SCOPE_SERVICES)
 
@@ -1456,6 +1708,24 @@ class Server:
                 )
                 self.refresh()
                 self._reply(msg)
+            elif msg.member == "AddSubscription":
+                tag = await asyncio.to_thread(
+                    add_subscription_sync, self.cfg, msg.body[0]
+                )
+                # The reload restarted the backend: rebuild so the next read sees the tag.
+                self.refresh()
+                self._reply(msg, SIG_S, [tag])
+            elif msg.member == "RefreshSubscription":
+                await asyncio.to_thread(
+                    refresh_subscription_sync, self.cfg, msg.body[0]
+                )
+                self.refresh()
+                self._reply(msg)
+            elif msg.member == "TestSubscription":
+                verdict = await asyncio.to_thread(
+                    test_subscription_sync, self.cfg, msg.body[0]
+                )
+                self._reply(msg, SIG_S, [verdict])
         except InvalidArgs as exc:
             self._error(msg, ERROR_INVALID_ARGS, str(exc))
         except AccessDenied as exc:
@@ -1629,6 +1899,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=_env_int("PROXY_SUITE_DBUS_TEST_TIMEOUT_MS", 3000, 100, 120000),
     )
     parser.add_argument("--runtime-dir", default=_env("PROXY_SUITE_RUNTIME_DIR", "/run"))
+    parser.add_argument(
+        "--state-dir", default=_env("PROXY_SUITE_STATE_DIR", "/var/lib/proxy-suite")
+    )
+    parser.add_argument(
+        "--proxy-mark", type=int, default=_env_int("PROXY_MARK", 0, 0, 0xFFFFFFFF)
+    )
     parser.add_argument("--proxy-ctl", default=_env("PROXY_CTL", "proxy-ctl"))
     parser.add_argument("--systemctl", default=_env("PROXY_SUITE_DBUS_SYSTEMCTL", "systemctl"))
     parser.add_argument(

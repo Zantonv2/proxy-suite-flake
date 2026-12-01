@@ -78,6 +78,8 @@ in
       SUB_CACHE_DIR = subscriptionCacheDir;
       SUB_META_DIR = subscriptionMetaDir;
       SUB_SETTINGS_FILE = toString subscriptionSettingsFile;
+      # `proxy subs test` runs the updater's "test <tag>" mode directly, in a temp cache.
+      SUBSCRIPTION_UPDATE_SCRIPT = toString ctx.scripts.subscriptionUpdateScript;
       RULE_SETS_FILE = toString (
         pkgs.writeText "proxy-suite-control" (
           builtins.toJSON (map (rs: { inherit (rs) name path; }) ruleSets)
@@ -103,6 +105,11 @@ in
       PROXYCHAINS_CONFIG = toString proxychainsConfigFile;
       PROXYCHAINS_QUIET_ARG = lib.removeSuffix " " proxychainsQuietArg;
       ROUTE_MODE_STATE_FILE = routeModeStateFile;
+      # The last route mode that proved itself, read when /run was cleared by a reboot.
+      ROUTE_MODE_LAST_GOOD_FILE = ctx.scripts.routeModeLastGoodFile;
+      # The proxy's own bypass mark (proxy.tproxy.proxyMark). The direct ping marks its sockets
+      # with it so a local TProxy/AWG/WARP rule keeps the probe out of the proxy.
+      PROXY_MARK = toString proxyCfg.tproxy.proxyMark;
       # The configuration's routing in sections, each at its priority ("sections"), and the
       # rules `proxy rules` adds: its spool, and what root rendered of it.
       ROUTING_RULES_FILE = toString routeModeRulesFile;

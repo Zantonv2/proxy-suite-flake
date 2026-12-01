@@ -210,7 +210,7 @@ class UnitTests(unittest.TestCase):
         finally:
             listener.close()
         self.assertFalse(payload["degraded"])
-        self.assertEqual(payload["source"], "tcp-ping")
+        self.assertEqual(payload["source"], "direct-probe")
         self.assertIsNotNone(payload["results"]["home-1"]["pingMs"])
         self.assertIsNone(payload["results"]["home-1"]["error"])
         self.assertEqual(payload["results"]["home-2"]["error"], "udp")
@@ -550,7 +550,7 @@ async def smoke_assertions(name: str, object_path: str, log: Path, state: Path):
 
     test = json.loads(await iface.call_test(["home-1"]))
     assert test["degraded"] is False, test
-    assert test["source"] == "tcp-ping", test
+    assert test["source"] == "direct-probe", test
     assert test["results"]["home-1"]["pingMs"] is not None, test
 
     async def expect_error(name, call):

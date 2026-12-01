@@ -227,12 +227,17 @@ let
   '';
 
   runtimeSubscriptionsBlock = ''
-    # subscriptions added at runtime
+    # subscriptions added at runtime. An invalid name or a collision with a declared one is
+    # fatal (the helper returns non-zero): ignoring it would shadow a declared cache.
+    RUNTIME_SUBS_LIST="$(_proxy_suite_runtime_subscriptions)" || {
+      echo "proxy-suite: refusing to start: the runtime subscription spool is invalid" >&2
+      exit 1
+    }
     while IFS=$'\t' read -r RUNTIME_SUB_TAG RUNTIME_SUB_SRC; do
       [ -n "$RUNTIME_SUB_TAG" ] || continue
       mapfile -d "" RUNTIME_SUB_FLAGS < <(_proxy_suite_runtime_subscription_flags "$RUNTIME_SUB_TAG")
       _proxy_suite_load_subscription "$RUNTIME_SUB_TAG" "$RUNTIME_SUB_SRC"${runtimeFetchArgs} "''${RUNTIME_SUB_FLAGS[@]}"
-    done < <(_proxy_suite_runtime_subscriptions)
+    done <<< "$RUNTIME_SUBS_LIST"
   '';
 
   # $SUB_UPDATE_MODE "due" (the timer's unit): only the subscriptions whose interval has run
@@ -243,20 +248,32 @@ let
       interval = explicitIntervalSeconds sub;
     in
     ''
-      if [ "$SUB_UPDATE_MODE" != due ] || _proxy_suite_subscription_due ${lib.escapeShellArg sub.tag} ${
-        lib.escapeShellArg (if interval == null then "" else toString interval)
-      }; then
-        if _proxy_suite_fetch_subscription ${lib.escapeShellArg sub.tag} ${lib.escapeShellArg (mkSubscriptionUrlSource sub)}${mkDeclaredFetchArgs sub}; then
-          echo "Updated subscription: ${sub.tag}"
-        else
-          FAILED=1
+      # tag/test select one subscription (SUB_UPDATE_TAG); all/due take every one.
+      if { [ "$SUB_UPDATE_MODE" != tag ] && [ "$SUB_UPDATE_MODE" != test ]; } \
+        || [ "$SUB_UPDATE_TAG" = ${lib.escapeShellArg sub.tag} ]; then
+        if [ "$SUB_UPDATE_MODE" != due ] || _proxy_suite_subscription_due ${lib.escapeShellArg sub.tag} ${
+          lib.escapeShellArg (if interval == null then "" else toString interval)
+        }; then
+          if _proxy_suite_fetch_subscription ${lib.escapeShellArg sub.tag} ${lib.escapeShellArg (mkSubscriptionUrlSource sub)}${mkDeclaredFetchArgs sub}; then
+            echo "Updated subscription: ${sub.tag}"
+          else
+            FAILED=1
+          fi
         fi
       fi
     '';
 
   runtimeSubscriptionsFetchBlock = ''
+    RUNTIME_SUBS_LIST="$(_proxy_suite_runtime_subscriptions)" || {
+      echo "proxy-suite: refusing to update: the runtime subscription spool is invalid" >&2
+      exit 1
+    }
     while IFS=$'\t' read -r RUNTIME_SUB_TAG RUNTIME_SUB_SRC; do
       [ -n "$RUNTIME_SUB_TAG" ] || continue
+      # --tag/--test select one subscription; every other mode takes them all.
+      if [ -n "''${SUB_UPDATE_TAG:-}" ] && [ "$RUNTIME_SUB_TAG" != "$SUB_UPDATE_TAG" ]; then
+        continue
+      fi
       if [ "$SUB_UPDATE_MODE" = due ] &&
         ! _proxy_suite_subscription_due "$RUNTIME_SUB_TAG" "$(_proxy_suite_runtime_subscription_interval "$RUNTIME_SUB_TAG")"; then
         continue
@@ -267,7 +284,7 @@ let
       else
         FAILED=1
       fi
-    done < <(_proxy_suite_runtime_subscriptions)
+    done <<< "$RUNTIME_SUBS_LIST"
   '';
 
   subscriptionTagsFile = pkgs.writeText "proxy-suite-core" (

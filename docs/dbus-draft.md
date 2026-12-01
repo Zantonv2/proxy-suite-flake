@@ -86,6 +86,17 @@ same methods. There the caller is already the only user, so scope checks collaps
     <method name="SetZapret">
       <arg name="enabled" type="b" direction="in"/>
     </method>
+    <method name="AddSubscription">
+      <arg name="url" type="s" direction="in"/>
+      <arg name="tag" type="s" direction="out"/>
+    </method>
+    <method name="RefreshSubscription">
+      <arg name="tag" type="s" direction="in"/>
+    </method>
+    <method name="TestSubscription">
+      <arg name="tag" type="s" direction="in"/>
+      <arg name="json" type="s" direction="out"/>
+    </method>
   </interface>
 
   <interface name="org.freedesktop.DBus.Properties">
@@ -249,10 +260,16 @@ delay of the member it uses now, as in the CLI.
 
 ### `Test(tags: as) -> s`
 
-A TCP-connect timing for each tag, from this host to the outbound's own server. There is no
+A direct timing for each tag, from this host to the outbound's own server. There is no
 Clash API and no broker: the daemon reads `outbound-endpoints.json` next to the inventory
-(`{ "home-1": { "server": "203.0.113.10", "port": 443, "network": "tcp" } }`) and
-times `connect(2)`. An empty list means every non-group exit tag in the current inventory.
+(`{ "home-1": { "server": "203.0.113.10", "port": 443, "network": "tcp" } }`), then
+times a TCP handshake and, on a TLS port, a TLS handshake. An empty list
+means every non-group exit tag in the current inventory.
+
+The probe is direct: it never goes through the proxy. The socket carries
+`proxy.tproxy.proxyMark` (when the daemon runs as root) so a local TProxy, AmneziaWG or
+WARP rule keeps it out of the tunnel; `marked` reports whether that was possible. An
+unmarked probe is still measured, but says so instead of pretending it was direct.
 
 ```json
 {
@@ -260,20 +277,23 @@ times `connect(2)`. An empty list means every non-group exit tag in the current 
   "generatedAt": "2026-11-23T10:00:00Z",
   "url": "https://www.gstatic.com/generate_204",
   "timeoutMs": 3000,
-  "source": "tcp-ping",
+  "source": "direct-probe",
   "degraded": false,
   "results": {
-    "home-1": { "pingMs": 24, "delayMs": null, "error": null },
-    "home-2": { "pingMs": null, "delayMs": null, "error": "timeout" },
-    "home-3": { "pingMs": null, "delayMs": null, "error": "udp" }
+    "home-1": { "pingMs": 24, "rawMs": 24, "method": "tls", "suspect": false, "marked": true, "delayMs": null, "error": null },
+    "home-2": { "pingMs": null, "rawMs": null, "method": "tcp", "suspect": false, "marked": true, "delayMs": null, "error": "timeout" },
+    "home-3": { "pingMs": null, "rawMs": null, "method": "udp", "suspect": false, "marked": true, "delayMs": null, "error": "udp" }
   }
 }
 ```
 
-`source` is `tcp-ping` or `unavailable`. `pingMs` is the TCP handshake time; `delayMs` is
-always `null` in schema 1, because this API deliberately has no URL-delay probe. An error
-is one of `timeout`, `refused`, `failed`, `no-dns`, `no-endpoint`, `udp` (QUIC, WireGuard
-and mKCP have no TCP handshake), `is-a-group`, or `endpoints-unavailable`.
+`source` is `direct-probe` or `unavailable`. `method` is `tcp`, `tls` or `udp`.
+`pingMs` is the measured time; `delayMs` is always `null` in schema 1, because this API
+deliberately has no URL-delay probe. A failure has `pingMs: null`, never `0`: `0` would
+read as a healthy (green) latency. A public reading of 10 ms or less cannot be a real round trip
+and is flagged `suspect: true` with `pingMs: null`; `rawMs` keeps what was measured. An
+error is one of `timeout`, `refused`, `failed`, `no-dns`, `no-endpoint`, `udp` (QUIC,
+WireGuard and mKCP have no TCP handshake), `is-a-group`, or `endpoints-unavailable`.
 
 `degraded` is `true` when no `outbound-endpoints.json` could be read. Results are then
 per-tag `endpoints-unavailable`, not an exception: a TUN-only host is the expected case
@@ -313,6 +333,35 @@ override" and fall back to the Nix-configured default. (A call that is already e
 idempotent and may not rewrite the file.) That file has exactly one writer, the
 `proxy-suite-route-mode@` unit (`setRouteModeScript`); no other unit declares the
 `proxy-suite` runtime directory.
+
+The switch is atomic. `setRouteModeScript` snapshots the current mode and the rendered
+`config.json`/`outbounds.json`/`clash-api.json` of every consumer that is running, writes
+the new mode, restarts those consumers, then verifies each is active, rendered a non-empty
+config and left no `start-errors.json`. Only then is the mode also written to
+`/var/lib/proxy-suite/route-mode` (the "last good" file the start scripts read after a
+reboot). On any failure the previous mode and configs are restored and the consumers are
+restarted, so a failed switch never leaves the new mode behind. `SetMode` reports success
+only after that verification; `Status` carries any `start-errors.json` reason in
+`warnings`.
+
+### `AddSubscription(url: s) -> s`
+
+Adds a runtime subscription through `proxy-ctl proxy subs add --json <url>` and returns its
+generated tag. The URL must be `https://` unless `proxy.runtimeSubscriptions.allowHttp` is
+set. A tag that collides with a declarative subscription is an error, never silently
+ignored. Scope `outbounds`.
+
+### `RefreshSubscription(tag: s)`
+
+Starts `proxy-suite-subscription-update@<escaped tag>.service`, which refetches that one
+declared or runtime subscription and restarts the proxy only if its cache changed. Scope
+`outbounds`. An unknown tag is `InvalidArgs`; a missing template unit is `Unavailable`.
+
+### `TestSubscription(tag: s) -> s`
+
+Runs the updater's `test <tag>` mode: it fetches into a private temporary cache and reports
+`{"tag": ..., "ok": true, "proxies": N}` or `{"tag": ..., "ok": false, "error": ...}`
+without touching the running config. Scope `member`.
 
 ### `SetTun(enabled: b)`
 
@@ -396,15 +445,18 @@ next read is fresh.
 
 | D-Bus | Existing implementation | Notes |
 |---|---|---|
-| `Status` | `proxy-ctl status --json` -> `proxy_ctl._status_snapshot()` | Units via `systemctl show`; route mode from `/run/proxy-suite/route-mode`; outbound and groups from the runtime inventory proxy-ctl already reads; autoProxy and zapret state files. |
+| `Status` | `proxy-ctl status --json` -> `proxy_ctl._status_snapshot()` | Units via `systemctl show`; route mode from `/run/proxy-suite/route-mode`, falling back to `/var/lib/proxy-suite/route-mode` (last good); outbound and groups from the runtime inventory proxy-ctl already reads; autoProxy and zapret state files. `warnings` carries what a start script refused in `start-errors.json`. |
 | `Outbounds` | `proxy-ctl status --tab outbounds` -> `proxy_model.outbound_rows()` | Rows plus `summary`. Merge the inventories below for TUN-only. |
 | `Snapshot` | the cached `Status` and `Outbounds` payloads | One object: status, capabilities, compact rows (no inventories). |
-| `Test` | TCP connect to `outbound-endpoints.json` (the file `proxy-ctl proxy outbounds test --ping` reads) | No Clash API, no broker, no secret. Per-tag degraded result when the endpoints file is absent. |
+| `Test` | Direct probe (TCP, then a TLS handshake on a TLS port) of `outbound-endpoints.json` (the file `proxy-ctl proxy outbounds test --ping` reads) | No Clash API, no broker, no secret. Per-tag degraded result when the endpoints file is absent. |
 | `Pin` | `proxy-ctl proxy pin <tag> [--in <group>]` / `proxy unpin [--in <group>]` | Scope `routing`. The two D-Bus arguments are the CLI's tag and `--in` group; the old slash form is rejected. |
 | `SetMode` | `proxy-suite-route-mode@<mode>.service` | Scope `routing`. `default` is the `default` instance. |
 | `SetTun` | start/stop `proxy-suite-tun.service` (+ kill-switch stop) | Scope `services`. |
 | `SetProxy` | start/stop `proxy-suite-socks.service`, and TProxy/TUN on `off` | Scope `services`. |
 | `SetZapret` | start/stop `proxy-suite-zapret.service` | Scope `services`; the `zapret` scope is for learned sites and cutoff, not the service. |
+| `AddSubscription` | `proxy-ctl proxy subs add --json <url>` | Scope `outbounds`; returns the tag proxy-ctl generated. |
+| `RefreshSubscription` | `proxy-suite-subscription-update@<escaped tag>.service` | Scope `outbounds`; the updater refetches just that tag. |
+| `TestSubscription` | `proxy-ctl proxy subs test <tag>` (the updater's `test` mode) | Scope `member`; private temp cache, no config change. |
 | `PropertiesChanged` | `refreshInterval` poll of the files above | Never from the journal. |
 
 ### Inventories
@@ -447,10 +499,11 @@ machine without teaching it that the CLI reads a different file.
   truth for `Outbounds` and the list `Test` walks.
 - `/run/proxy-suite-*/outbound-endpoints.json` —
   `{tag: {server, port, network}}`, written by the socks start script (mode 0600, or 0640
-  for the userControl group). `Test` times a TCP connect to these servers; nothing else
+  for the userControl group). `Test` probes these servers directly; nothing else
   uses the file.
-- `/run/proxy-suite/route-mode`, the zapret and autoProxy state files, and
-  `systemctl show` for the rest of `Status`.
+- `/run/proxy-suite/route-mode`, falling back to `/var/lib/proxy-suite/route-mode`
+  after a reboot, plus each instance's `start-errors.json` (what a refused config said),
+  the zapret and autoProxy state files, and `systemctl show` for the rest of `Status`.
 
 There is no Clash API client in the daemon, no broker and no secret file. The endpoints
 file carries destination addresses, not credentials, but it is still root-only because it
@@ -471,6 +524,8 @@ from `options/user-control-scopes.nix`.
 | `Pin(tag, group)` | yes | `routing` |
 | `SetMode(mode)` | yes | `routing` |
 | `SetTun(bool)`, `SetProxy(bool)`, `SetZapret(bool)` | yes | `services` |
+| `AddSubscription(url)`, `RefreshSubscription(tag)` | yes | `outbounds` |
+| `TestSubscription(tag)` | yes | any member (a fetch verdict; no credentials leave the host) |
 | receive `PropertiesChanged` | yes | any local user |
 
 - An empty `scopes` list means all scopes, as everywhere else in proxy-suite.
@@ -524,11 +579,11 @@ Absent entries mean the call returns `Error.Unavailable` or a per-tag error, not
 
 Decision: no private Clash API for TUN. The always-on loopback API option was considered
 and rejected by the user, so there is no `tun-clash` capability, no broker, and no
-`/proxies/{tag}/delay` call anywhere in this design. The fallback is TCP ping only.
+`/proxies/{tag}/delay` call anywhere in this design. The fallback is a direct probe only.
 
 What that means on a host:
 
-- `Test` walks the inventory's exit tags and times a TCP connect to each server recorded
+- `Test` walks the inventory's exit tags and probes each server directly, as recorded
   in `outbound-endpoints.json`.
 - Only the socks start script writes that file today; the TUN and per-app start scripts do
   not. On a TUN-only host `Test` returns `degraded: true` with per-tag
@@ -586,7 +641,7 @@ route-mode writer's `default` plus four explicit modes against a temp state file
 ## Resolved decisions and deferred items
 
 1. **TUN Clash API — rejected, final.** No private API, no broker, no
-   `/proxies/{tag}/delay`, no Clash client anywhere in the daemon. `Test` is TCP ping
+   `/proxies/{tag}/delay`, no Clash client anywhere in the daemon. `Test` is a direct probe
    from `outbound-endpoints.json` only; a TUN-only host without that file reports
    `degraded: true` with per-tag `endpoints-unavailable`.
 2. **Group pins — resolved, final.** `Pin(tag, group)` is the two-argument signature. The

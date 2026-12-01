@@ -2692,6 +2692,56 @@ class OutboundTestTest(EnvTest):
         self.assertEqual(ctl._test_ping({"server": "127.0.0.1", "port": port, "network": "udp"}), "udp")
         self.assertEqual(ctl._test_ping(None), "-")
 
+    def test_probe_failure_is_null_never_zero(self):
+        # A closed port is a failure, not a 0 ms success: 0 reads as green.
+        result = ctl._probe_server({"server": "127.0.0.1", "port": 9, "network": "tcp"})
+        self.assertIsNone(result["ms"])
+        self.assertIn(result["error"], {"refused", "timeout", "failed"})
+        self.assertFalse(result["suspect"])
+        # A local listener answers, and loopback is never called suspect.
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            port = server.getsockname()[1]
+            result = ctl._probe_server({"server": "127.0.0.1", "port": port, "network": "tcp"})
+        self.assertIsInstance(result["ms"], int)
+        self.assertGreater(result["ms"], 0)
+        self.assertFalse(result["suspect"])
+        self.assertEqual(result["error"], None)
+
+    def test_proxy_delays_drop_zero_and_negative(self):
+        delays = ctl._proxy_delays_from(
+            {
+                "a": {"history": [{"delay": 0}]},
+                "b": {"history": [{"delay": -1}]},
+                "c": {"history": [{"delay": 42}]},
+                "d": {"history": []},
+            }
+        )
+        self.assertEqual(delays, {"c": 42})
+
+    def test_boot_ping_records_only_healthy_readings(self):
+        self.write(
+            "outbound-endpoints.json",
+            {
+                "ok": {"server": "127.0.0.1", "port": 1, "network": "tcp"},
+                "dead": {"server": "127.0.0.1", "port": 2, "network": "tcp"},
+                "fast": {"server": "127.0.0.1", "port": 3, "network": "tcp"},
+            },
+        )
+        replies = {
+            "ok": {"ms": 27, "method": "tcp", "error": None, "suspect": False, "marked": True},
+            "dead": {"ms": None, "method": "tcp", "error": "timeout", "suspect": False, "marked": True},
+            "fast": {"ms": 3, "method": "tcp", "error": None, "suspect": True, "marked": True},
+        }
+        names = {1: "ok", 2: "dead", 3: "fast"}
+        self.patch("_probe_server", lambda endpoint, timeout=3: replies[names[endpoint["port"]]])
+        status, _out, err = run(ctl.cmd_outbounds_boot_ping)
+        self.assertEqual(status, 0)
+        with open(self.path("outbound-delays.json")) as handle:
+            self.assertEqual(json.load(handle), {"ok": 27})
+        self.assertIn("1 of 3 servers answered", err)
+
     def test_every_test(self):
         self.write("outbound-endpoints.json", {"own-vps": {"server": "127.0.0.1", "port": 9, "network": "udp"}})
         out = ok(ctl.cmd_outbounds, "test", "--ping", "--delay", "--download")

@@ -934,6 +934,74 @@ let
       };
     }
     {
+      # At boot, refetch every declared and runtime subscription once, before the proxy reads
+      # the caches: a server the provider added or removed is seen at once, not after the timer.
+      # Ordered before the backends so their start script reads the fresh cache; a dead
+      # provider keeps its previous cache and never fails the boot (the updater's boot mode
+      # exits 0).
+      enable = proxyEnabled && (socksEnabled || proxyCfg.autostart != null);
+      name = "proxy-suite-subscription-boot";
+      value =
+        (mkOneshotService {
+          description = "Refresh every proxy-suite subscription at boot";
+          after = [ "network-online.target" ];
+          wants = [ "network-online.target" ];
+          wantedBy = [ "multi-user.target" ];
+          execStart = "${scripts.subscriptionUpdateScript} boot";
+          stateDirectory = "proxy-suite";
+          extraServiceConfig = {
+            RemainAfterExit = false;
+          }
+          // spoolReaderSandbox [ ];
+        })
+        // {
+          before = [
+            "${serviceNames.socks}.service"
+            "${serviceNames.tun}.service"
+            "${serviceNames.perAppTun}.service"
+          ];
+        };
+    }
+    {
+      # One-shot latency pass after the local proxy is up: TCP/TLS-probe every server once,
+      # directly, and record it for Status/Outbounds. It never switches anything and never
+      # holds the boot: the command bounds each connect itself and exits 0.
+      enable = proxyEnabled && socksEnabled;
+      name = "proxy-suite-outbound-boot-test";
+      value = mkOneshotService {
+        description = "Ping every proxy-suite outbound once at boot";
+        after = [ "${serviceNames.socks}.service" ];
+        wantedBy = [ "multi-user.target" ];
+        execStart = scripts.bootPingScript;
+        extraServiceConfig = {
+          RemainAfterExit = false;
+          # A few dead servers must not hold multi-user.target.
+          TimeoutStartSec = "90s";
+          # The delays file lives beside the inventory the socks unit made.
+          ReadWritePaths = [ "-${socksRuntimeDir}" ];
+        }
+        // spoolReaderSandbox [ ];
+      };
+    }
+    {
+      # proxy-ctl proxy subs refresh <tag>: one subscription now (D-Bus RefreshSubscription).
+      # %I is the tag with systemd's escaping undone, which is what the updater compares
+      # against the declared and runtime tags; %i would be the escaped instance.
+      enable = proxyEnabled;
+      name = "proxy-suite-subscription-update@";
+      value = mkOneshotService {
+        description = "Refresh proxy-suite subscription %i";
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        execStart = "${scripts.subscriptionUpdateScript} tag %I";
+        stateDirectory = "proxy-suite";
+        extraServiceConfig = {
+          RemainAfterExit = false;
+        }
+        // spoolReaderSandbox [ ];
+      };
+    }
+    {
       # The timer's: each subscription only once its own interval has run out.
       enable = proxyEnabled;
       name = serviceNames.subscriptionRefresh;
@@ -966,6 +1034,9 @@ let
           # writable under ProtectSystem, whether or not it exists yet.
           RuntimeDirectory = "proxy-suite";
           RuntimeDirectoryPreserve = "yes";
+          # Where the last mode that proved itself is kept for the next boot. StateDirectory
+          # is writable even under ProtectSystem=strict, so no ReadWritePaths is needed.
+          StateDirectory = "proxy-suite";
           NoNewPrivileges = true;
           PrivateTmp = true;
         };

@@ -25,7 +25,7 @@ Serve io\.github\.FUFSoB\.ProxySuite on the system or session bus\. Off by defau
 
 Read-only calls need no privileges; Pin and SetMode require root or the routing
 userControl scope, the Set\* switches the services scope, and Test any userControl
-group\. Test is a TCP ping from outbound-endpoints\.json, not a Clash API call\.
+group\. Test is a direct TCP/TLS probe from outbound-endpoints\.json, not a Clash API call\.
 See docs/dbus-draft\.md\.
 
 **Type:** boolean\
@@ -113,8 +113,9 @@ Name of the unit declared under services\.proxy-suite\.internal\.services\.
 <a id="services-proxy-suite-dbus-testtimeoutms"></a>
 ## services\.proxy-suite\.dbus\.testTimeoutMs
 
-Timeout for one TCP-connect test, in milliseconds\. Matches proxy-ctl proxy
-outbounds test --ping; there is no URL-delay probe\.
+Timeout for one direct-probe test (the TCP handshake, and the TLS handshake when the
+port speaks TLS), in milliseconds\. Matches proxy-ctl proxy outbounds test --ping;
+there is no URL-delay probe\.
 
 **Type:** integer between 100 and 120000 (both inclusive)\
 **Default:** `3000`

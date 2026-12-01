@@ -438,6 +438,8 @@ def outbound_rows(_):
     nows = ctl._group_nows_from(proxies) if groups else {}
     # The backend's last probe of each proxy, as milliseconds; a tag it never tested is absent.
     delays = ctl._proxy_delays_from(proxies)
+    # The boot pass's direct reading, a fallback for what the backend has not tested yet.
+    boot = ctl._boot_delays()
     current = ctl._clash_current_from(proxies)
     down = {t for t, m in (ctl._group_state().get("members") or {}).items() if isinstance(m, dict) and m.get("up") is False}
     reputation = ctl._reputation_by_tag()
@@ -450,6 +452,8 @@ def outbound_rows(_):
         key = "/".join([*path, t])
         chosen, live = (ctl._s(groups[parent].get("pinned") or ""), nows.get(parent, "")) if parent else (pinned, current)
         group = groups.get(t)
+        # A group shows the delay of the member it uses now; null while it has no pick.
+        shown = ctl._s(nows.get(t) or "") if group is not None else t
         if group is not None:
             source = f"group: {ctl._s(group.get('strategy') or 'failover')}"
             notes = [f"pinned {ctl._s(group['pinned'])}"] if group.get("pinned") else [f"using {nows[t]}"] if nows.get(t) else []
@@ -472,8 +476,7 @@ def outbound_rows(_):
             "runtime": t in runtime or bool(group and group.get("runtime")),
             "parent_runtime": bool(parent and (groups.get(parent) or {}).get("runtime")),
             "disabled": t in disabled,
-            # A group shows the delay of the member it uses now; null while it has no pick.
-            "delay": delays.get(ctl._s(nows.get(t) or "")) if group is not None else delays.get(t),
+            "delay": delays.get(shown, boot.get(shown)),
         }
         # The member tag a group is using now, for front ends that show it as data.
         if group is not None:

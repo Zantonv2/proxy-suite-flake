@@ -50,6 +50,15 @@ let
   singBox = mkFixture "sing-box" { asOutbound = "singBox"; };
   singBoxStart = startOf singBox;
   singBoxTunnel = tunnelOf singBox;
+  # Endpoint rotation is opt-in: only an explicit list puts candidates in the tunnel.
+  rotating = mkFixture "sing-box" {
+    asOutbound = "singBox";
+    endpoints = [
+      "162.159.192.8:894"
+      "162.159.192.1:894"
+    ];
+  };
+  rotatingTunnel = tunnelOf rotating;
   xray = mkFixture "xray" { asOutbound = "singBox"; };
   xrayStart = startOf xray;
   hybrid = mkFixture "hybrid" { asOutbound = "singBox"; };
@@ -76,10 +85,11 @@ let
   tunnedTunnel = tunned.config.systemd.services."proxy-suite-warp-tunnel";
   tunnedBypass = generated.readDerivation (builtins.head tunnedTunnel.serviceConfig.ExecStartPre);
   # The priority comes from the module's constant, never a literal in the script.
-  bypassPriority = (import ../../modules/proxy-suite/derived.nix {
-    lib = pkgs.lib;
-    cfg = tunned.config.services.proxy-suite;
-  }).constants.proxyMarkBypassRulePriority;
+  bypassPriority =
+    (import ../../modules/proxy-suite/derived.nix {
+      lib = pkgs.lib;
+      cfg = tunned.config.services.proxy-suite;
+    }).constants.proxyMarkBypassRulePriority;
 
   # Rootless: no mark, so no rule to install (and no CAP_NET_ADMIN anyway).
   rootless = evalProxySuite [
@@ -452,12 +462,17 @@ in
     (
       assert hasInfix "TUNNEL_ENDPOINT='[2606:4700:d0::a29f:c001]:500'\n" (tunnelOf endpointed);
       assert !(hasInfix "candidates=(" (tunnelOf endpointed));
+      # The default is no rotation at all.
       assert hasInfix "TUNNEL_ENDPOINT=''\n" singBoxTunnel;
-      assert hasInfix ''candidates=("" 162.159.192.8:894 162.159.192.1:894 '' singBoxTunnel;
+      assert !(hasInfix "candidates=(" singBoxTunnel);
+      assert !(singBox.config.systemd.services."proxy-suite-warp-tunnel".serviceConfig ? StateDirectory);
+      # An explicit warp.endpoints list turns it on and logs the endpoint it picks.
+      assert hasInfix ''candidates=("" 162.159.192.8:894 162.159.192.1:894)'' rotatingTunnel;
       assert hasInfix ''ENDPOINT_STATE=/var/lib/proxy-suite/wg-tunnel/"$TUNNEL_TAG.endpoint"''
-        singBoxTunnel;
+        rotatingTunnel;
+      assert hasInfix "goes through" rotatingTunnel;
       assert
-        singBox.config.systemd.services."proxy-suite-warp-tunnel".serviceConfig.StateDirectory
+        rotating.config.systemd.services."proxy-suite-warp-tunnel".serviceConfig.StateDirectory
         == "proxy-suite/wg-tunnel";
       assert
         !(endpointed.config.systemd.services."proxy-suite-warp-tunnel".serviceConfig ? StateDirectory);

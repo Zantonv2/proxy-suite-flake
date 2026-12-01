@@ -74,8 +74,10 @@ let
   routeModeRoundTrip = pkgs.runCommand "proxy-suite-route-mode-roundtrip" { } ''
     set -euo pipefail
     state="$TMPDIR/route-mode"
+    last_good="$TMPDIR/route-mode.last-good"
     for mode in default whitelist blacklist all-proxy all-bypass; do
-      ROUTE_MODE_STATE_FILE="$state" ${routeModeControlScripts.setRouteModeScript} "$mode" >/dev/null 2>&1
+      ROUTE_MODE_STATE_FILE="$state" ROUTE_MODE_LAST_GOOD_FILE="$last_good" \
+        ${routeModeControlScripts.setRouteModeScript} "$mode" >/dev/null 2>&1
       got="$(cat "$state")"
       if [ "$got" != "$mode" ]; then
         echo "route mode $mode round-tripped as '$got'" >&2
@@ -142,9 +144,10 @@ in
       # One case arm lists every mode the setter accepts.
       assert pkgs.lib.hasInfix "default | whitelist | blacklist | all-proxy | all-bypass)"
         routeModeSetterScript;
-      # One writer, one value for every mode: "default" is written, never removed.
+      # One writer, one value for every mode: "default" is written, never removed. A
+      # rollback removes it only when no mode had been set before.
       assert pkgs.lib.hasInfix "state_file=" routeModeSetterScript;
-      assert !(pkgs.lib.hasInfix "rm -f" routeModeSetterScript);
+      assert pkgs.lib.hasInfix "last_good_file=" routeModeSetterScript;
       assert pkgs.lib.hasInfix "\"$state_file\"" routeModeSetterScript;
       true
     )

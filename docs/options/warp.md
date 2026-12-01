@@ -162,28 +162,15 @@ is blocked: another Cloudflare address, another WARP port (500, 1701, 4500, …)
 
 Other WARP endpoints, tried in turn after the profile’s own when the tunnel stops
 answering (the uplink being up): another address or port often gets through where the
-default one is blocked or throttled\. The one that worked is used again after a restart\.
-Off when ` endpoint ` (or a device’s) pins one\. For the “singBox” and “userspace” tunnels;
-“interface” and ` asAmneziaWg ` keep the profile’s endpoint\. ` [ ] `: the profile’s only\.
+default one is blocked or throttled\. Rotation is opt-in: with the default ` [ ] ` the
+tunnel only ever uses the profile’s own endpoint (or ` endpoint `)\. The one that worked is
+used again after a restart, and the start log says which it goes through\. Off when
+` endpoint ` (or a device’s) pins one\. For the “singBox” and “userspace” tunnels;
+“interface” and ` asAmneziaWg ` keep the profile’s endpoint\.
 
 **Type:** list of string matching the pattern (\\\[\[0-9A-Fa-f:\.]+]|\[^]:\[]+):\[0-9]+\
-**Default:**
-
-```nix
-[
-  "162.159.192.8:894"
-  "162.159.192.1:894"
-  "162.159.192.8:2408"
-  "162.159.192.1:2408"
-  "162.159.193.10:2408"
-  "188.114.96.1:2408"
-  "188.114.97.1:2408"
-  "162.159.192.1:945"
-  "162.159.193.10:4500"
-  "188.114.96.1:1701"
-  "188.114.97.1:955"
-]
-```
+**Default:** `[ ]`\
+**Example:** `[ "162.159.192.8:894" "162.159.192.1:2408" ]`
 
 <a id="services-proxy-suite-warp-generatorurl"></a>
 ## services\.proxy-suite\.warp\.generatorUrl
