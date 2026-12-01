@@ -689,6 +689,9 @@ def parse_hybrid_subscription(
 
 XRAY_SYSTEM_PROTOCOLS = ("freedom", "blackhole", "dns", "loopback")
 SING_BOX_SYSTEM_TYPES = ("direct", "block", "dns", "selector", "urltest")
+# A provider's own group: sing-box's selector / urltest. Never a server, but the panel puts
+# useful entries there ("Авто-Выбор", "Auto"), so they come in as selectable outbounds.
+SING_BOX_GROUP_TYPES = ("selector", "urltest")
 # sing-box dial fields that would steer around this host's routing (detour, marks, an
 # interface, a bind address) or name a DNS server this config does not have.
 SING_BOX_DIAL_KEYS = (
@@ -765,12 +768,74 @@ def _xray_config_entries(config: dict) -> list[tuple[str, dict]]:
         else:
             raise ValueError(f"it dials through another outbound ({hop}), which a subscription entry cannot bring")
     remark = config.get("remarks") if isinstance(config.get("remarks"), str) else ""
-    return [(remark, main)]
+    entries = [(remark, main)]
+    # A balancer is a group of the config's outbounds, not an outbound of its own. XRay has no
+    # selector to carry to us, so the one selectable entry it can become is the exit it would
+    # dial (its "proxy" outbound here): a copy under the balancer's tag, which is what the
+    # panel's "Авто-Выбор" looks like in a client that has no balancer support.
+    for balancer in (config.get("routing") or {}).get("balancers") or []:
+        if not isinstance(balancer, dict):
+            continue
+        tag = balancer.get("tag")
+        if not isinstance(tag, str) or not tag:
+            continue
+        declared = balancer.get("selector")
+        if not isinstance(declared, list):
+            continue
+        selectors = [s for s in declared if isinstance(s, str)]
+        if not _balancer_selects(selectors, str(main.get("tag") or "")):
+            continue
+        copy = json.loads(json.dumps(main))
+        copy["tag"] = tag
+        entries.append((tag, copy))
+    return entries
 
 
-def json_subscription_entries(data: bytes) -> "tuple[str, list] | None":
-    """(kind, [(remark, outbound)]) of a JSON body: "xray" or "sing-box", from whole configs or
-    an array of outbounds; None when the body is not JSON of either."""
+def _balancer_selects(selectors: list[str], tag: str) -> bool:
+    """Whether an XRay balancer's selector, a list of regexes, names this outbound tag.
+    An empty selector matches every outbound, as XRay's does."""
+    if not selectors:
+        return True
+    for selector in selectors:
+        try:
+            if re.search(selector, tag):
+                return True
+        except re.error:
+            continue
+    return False
+
+
+def _sing_box_groups(outbounds: list) -> list[dict]:
+    """The provider's own selector / urltest groups, as {tag, type, outbounds, default, ...}.
+
+    Fetched ones are not outbounds of ours yet: their members name the panel's tags, which
+    the parser renames, so it turns them into selectable outbounds after the servers."""
+    groups = []
+    for ob in outbounds:
+        if not isinstance(ob, dict) or ob.get("type") not in SING_BOX_GROUP_TYPES:
+            continue
+        tag = ob.get("tag")
+        if not isinstance(tag, str) or not tag:
+            continue
+        members = [m for m in ob.get("outbounds") or [] if isinstance(m, str) and m]
+        if not members:
+            continue
+        group = {"tag": tag, "type": ob["type"], "outbounds": members}
+        default = ob.get("default")
+        if isinstance(default, str) and default:
+            group["default"] = default
+        for key in ("url", "interval", "tolerance"):
+            if key in ob:
+                group[key] = ob[key]
+        groups.append(group)
+    return groups
+
+
+def json_subscription_entries(data: bytes) -> "tuple[str, list, list] | None":
+    """(kind, [(remark, outbound)], [provider group]) of a JSON body: "xray" or "sing-box",
+    from whole configs or an array of outbounds; None when the body is not JSON of either.
+    A provider group is an entry json_subscription_entries cannot be: a sing-box selector /
+    urltest, or (already synthesized) a balancer copy of an XRay config."""
     text = data.removeprefix(b"\xef\xbb\xbf").strip()
     if text[:1] not in (b"{", b"["):
         return None
@@ -783,6 +848,7 @@ def json_subscription_entries(data: bytes) -> "tuple[str, list] | None":
     if not items:
         return None
     entries: list = []
+    groups: list = []
     if all(isinstance(item.get("outbounds"), list) for item in items):
         kinds = {_json_kind(ob) for item in items for ob in item["outbounds"]} - {None}
         if len(kinds) != 1:
@@ -796,8 +862,9 @@ def json_subscription_entries(data: bytes) -> "tuple[str, list] | None":
                     print(f"warning: skipping config {index}: {exc}", file=sys.stderr)
             else:
                 entries.extend((str(ob.get("tag") or ""), ob) for ob in item["outbounds"]
-                               if ob.get("type") not in SING_BOX_SYSTEM_TYPES)
-        return kind, entries
+                               if isinstance(ob, dict) and ob.get("type") not in SING_BOX_SYSTEM_TYPES)
+                groups.extend(_sing_box_groups(item["outbounds"]))
+        return kind, entries, groups
     kinds = {_json_kind(item) for item in items}
     if len(kinds) != 1 or None in kinds:
         return None
@@ -807,11 +874,13 @@ def json_subscription_entries(data: bytes) -> "tuple[str, list] | None":
             entries.append((str(ob.get("tag") or ""), ob))
         elif kind == "sing-box" and ob.get("type") not in SING_BOX_SYSTEM_TYPES:
             entries.append((str(ob.get("tag") or ""), ob))
-    return kind, entries
+    if kind == "sing-box":
+        groups = _sing_box_groups(items)
+    return kind, entries, groups
 
 
 def parse_json_subscription(
-    found: tuple[str, list],
+    found: tuple[str, list, list],
     tag_prefix: str,
     routing_mark: int | None,
     backend: str,
@@ -820,8 +889,10 @@ def parse_json_subscription(
     tweaks: dict | None = None,
 ):
     """The entries json_subscription_entries found, for the backend: a list, or on hybrid
-    {singBox, xray}. Ones the backend cannot run (XRay configs on sing-box) are reported and left."""
-    kind, entries = found
+    {singBox, xray}. Ones the backend cannot run (XRay configs on sing-box) are reported and left.
+    A provider selector / urltest group becomes one selectable outbound of its own, its members
+    renamed to the tags the servers got, so the panel's "Авто-Выбор" is a row like any server."""
+    kind, entries, groups = found
     tweaks = checked_tweaks(tweaks)
     out_kind = "xray" if kind == "xray" else "singBox"
     if backend == "hybrid":
@@ -836,11 +907,23 @@ def parse_json_subscription(
     else:
         result = []
     seen: set[str] = set()
+    # The provider's tag of each kept entry, and of each one left out, so a group's members
+    # can be mapped to the tags the servers got (or dropped when a member was).
+    final_by_tag: dict[str, str] = {}
+    dropped_tags: set[str] = set()
+
+    def append(outbound: dict) -> None:
+        if backend == "hybrid":
+            result[out_kind].append(outbound)
+        else:
+            result.append(outbound)
+
     for index, (remark, outbound) in enumerate(entries):
         if len(seen) >= MAX_SUBSCRIPTION_ENTRIES:
             print(f"warning: subscription has more than {MAX_SUBSCRIPTION_ENTRIES} entries: the rest are left out", file=sys.stderr)
             break
         outbound = json.loads(json.dumps(outbound))
+        original = str(outbound.get("tag") or "")
         name = outbound.get("protocol") or outbound.get("type")
         try:
             if keys := local_file_keys(outbound):
@@ -865,9 +948,11 @@ def parse_json_subscription(
                 raise ValueError("it turns certificate checks off (see allowInsecure)")
         except RefusedServer as exc:
             print(f"warning: skipping entry {index} ({name}): {exc}", file=sys.stderr)
+            dropped_tags.add(original)
             continue
         except ValueError as exc:
             print(f"warning: skipping entry {index} ({name}): {exc}", file=sys.stderr)
+            dropped_tags.add(original)
             continue
         tag = _unique_tag(make_tag(tag_prefix, remark, index), seen)
         seen.add(tag)
@@ -886,8 +971,67 @@ def parse_json_subscription(
             if routing_mark is not None:
                 outbound["routing_mark"] = routing_mark
             _sing_box_tweaks(outbound, tweaks)
-        if backend == "hybrid":
-            result[out_kind].append(outbound)
-        else:
-            result.append(outbound)
+        if original:
+            final_by_tag[original] = tag
+        append(outbound)
+
+    # A provider group (sing-box selector / urltest) is not a server: its members are the
+    # panel's tag names, which just got renamed. Emit it as one selectable outbound whose
+    # members are those final tags. Groups that hold groups are emitted after the groups they
+    # name; an unresolvable one is reported once and left out rather than becoming a broken
+    # entry the backend refuses.
+    if groups:
+        group_tags = {g["tag"] for g in groups}
+        emitted: dict[str, str] = {}
+        pending = list(groups)
+        while pending:
+            progressed = False
+            for group in list(pending):
+                gtag = group["tag"]
+                members: list[str] = []
+                deferred = False
+                for member in group["outbounds"]:
+                    if member in final_by_tag:
+                        final = final_by_tag[member]
+                    elif member in emitted:
+                        final = emitted[member]
+                    elif member in dropped_tags:
+                        continue
+                    elif member in group_tags:
+                        deferred = True
+                        break
+                    else:
+                        # Names nothing this subscription brought (DIRECT, a panel's own
+                        # marker): not a member for us.
+                        continue
+                    if final not in members:
+                        members.append(final)
+                if deferred:
+                    continue
+                pending.remove(group)
+                progressed = True
+                if not members:
+                    print(f"warning: provider group {gtag!r} has no usable member; leaving it out", file=sys.stderr)
+                    dropped_tags.add(gtag)
+                    continue
+                if len(seen) >= MAX_SUBSCRIPTION_ENTRIES:
+                    print(f"warning: subscription has more than {MAX_SUBSCRIPTION_ENTRIES} entries: the rest are left out", file=sys.stderr)
+                    pending.clear()
+                    break
+                tag = _unique_tag(make_tag(tag_prefix, gtag, len(entries)), seen)
+                seen.add(tag)
+                group_out = {"type": group["type"], "tag": tag, "outbounds": members}
+                if group["type"] == "selector":
+                    default = group.get("default") or ""
+                    group_out["default"] = final_by_tag.get(default) or emitted.get(default) or members[0]
+                else:
+                    for key in ("url", "interval", "tolerance"):
+                        if key in group:
+                            group_out[key] = group[key]
+                emitted[gtag] = tag
+                append(group_out)
+            if not progressed:
+                for group in pending:
+                    print(f"warning: provider group {group['tag']!r} refers to a group this host could not import; leaving it out", file=sys.stderr)
+                break
     return result

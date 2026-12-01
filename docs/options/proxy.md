@@ -1337,9 +1337,12 @@ often than hourly)\. ` proxy-ctl proxy subs update ` refetches them all now\.
 
 Subscription URLs that serve a list of proxy links (plain or base64), or JSON: whole XRay
 configs, as Remnawave and the like serve Happ (on the XRay and hybrid backends), or sing-box
-outbounds\. Of JSON, the proxies alone: the panel’s routing and DNS are left out\. Fetched
-on first start, cached, and refreshed on a timer\. What the server says of the subscription
-(traffic, expiry, a title, an announcement) shows in ` proxy-ctl proxy subs `\.
+outbounds\. Of JSON, the proxies alone: the panel’s routing and DNS are left out\. A panel’s
+own groups are kept as selectable entries, not groups: sing-box ` selector ` / ` urltest `
+outbounds become one row each, with their members, and an XRay ` routing.balancers ` entry
+becomes the exit it would dial, under the balancer’s tag\. Fetched on first start, cached,
+and refreshed on a timer\. What the server says of the subscription (traffic, expiry, a
+title, an announcement) shows in ` proxy-ctl proxy subs `\.
 ` proxy-ctl proxy subs add ` adds more at runtime\.
 
 **Type:** list of (submodule)\

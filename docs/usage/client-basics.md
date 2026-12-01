@@ -72,6 +72,11 @@ configs, with what links cannot say, such as XHTTP's `extra` and a fragment. pro
 the proxy out of each, leaving the panel's routing and DNS out; XRay's configs need the XRay
 or hybrid backend. A sing-box config or a list of sing-box outbounds works the same way.
 
+A panel's own groups come along as selectable entries, not as groups: sing-box `selector` and
+`urltest` outbounds ("Авто-Выбор", "Auto") keep their members and show up as one row each, and
+an XRay `routing.balancers` entry becomes the exit it would dial, under the balancer's name.
+Pick one like any server; the panel's tags are renamed with the subscription prefix.
+
 The HWID is derived from `/etc/machine-id` and stays the same across rebuilds and reinstalls
 of the state; `proxy.subscriptionHwidFile` gives one of your own, such as the old machine's
 from `proxy-ctl proxy subs show`, to keep its device slot. At runtime:

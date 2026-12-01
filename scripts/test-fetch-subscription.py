@@ -642,6 +642,82 @@ class JsonSubscriptionTests(unittest.TestCase):
         self.assertIn("private address", err)
         self.assertEqual(len(self.entries(body, "sing-box", allow_private=True)[0]), 2)
 
+    def test_sing_box_groups_become_selectable_entries(self):
+        body = {"outbounds": [
+            {"type": "selector", "tag": "🌐 Авто-Выбор", "outbounds": ["A", "Auto fastest"],
+             "default": "Auto fastest"},
+            {"type": "urltest", "tag": "Auto fastest", "outbounds": ["A", "B"],
+             "url": "https://example.com/", "interval": "1m", "tolerance": 50},
+            {"type": "trojan", "tag": "A", "server": "a.example.com", "server_port": 443,
+             "password": "p", "tls": {"enabled": True, "server_name": "a.example.com"}},
+            {"type": "trojan", "tag": "B", "server": "b.example.com", "server_port": 443,
+             "password": "p", "tls": {"enabled": True, "server_name": "b.example.com"}},
+            {"type": "direct", "tag": "direct"},
+        ]}
+        obs, err = self.entries(body, "sing-box")
+        self.assertEqual([ob["tag"] for ob in obs],
+                         ["sub-A", "sub-B", "sub-Auto-fastest", "sub-Авто-Выбор"])
+        by = {ob["tag"]: ob for ob in obs}
+        # The panel's balancer is a row of its own, members renamed to the tags they got.
+        self.assertEqual(by["sub-Auto-fastest"]["type"], "urltest")
+        self.assertEqual(by["sub-Auto-fastest"]["outbounds"], ["sub-A", "sub-B"])
+        self.assertEqual((by["sub-Auto-fastest"]["url"], by["sub-Auto-fastest"]["interval"],
+                          by["sub-Auto-fastest"]["tolerance"]), ("https://example.com/", "1m", 50))
+        self.assertEqual(by["sub-Авто-Выбор"]["type"], "selector")
+        self.assertEqual(by["sub-Авто-Выбор"]["outbounds"], ["sub-A", "sub-Auto-fastest"])
+        self.assertEqual(by["sub-Авто-Выбор"]["default"], "sub-Auto-fastest")
+        self.assertNotIn("left out", err)
+
+    def test_group_members_that_were_dropped_shrink_it(self):
+        body = {"outbounds": [
+            {"type": "selector", "tag": "Pick", "outbounds": ["A", "Insecure", "direct"],
+             "default": "Insecure"},
+            {"type": "trojan", "tag": "A", "server": "a.example.com", "server_port": 443,
+             "password": "p", "tls": {"enabled": True, "server_name": "a.example.com"}},
+            {"type": "trojan", "tag": "Insecure", "server": "i.example.com", "server_port": 443,
+             "password": "p", "tls": {"enabled": True, "server_name": "i.example.com", "insecure": True}},
+        ]}
+        obs, err = self.entries(body, "sing-box")
+        self.assertEqual([ob["tag"] for ob in obs], ["sub-A", "sub-Pick"])
+        # A dropped member and a system tag are not members; the default falls back to what is.
+        self.assertEqual(obs[1]["outbounds"], ["sub-A"])
+        self.assertEqual(obs[1]["default"], "sub-A")
+        self.assertIn("certificate checks off", err)
+        self.assertNotIn("has no usable member", err)
+
+    def test_group_without_a_usable_member_is_left_out(self):
+        body = {"outbounds": [
+            {"type": "selector", "tag": "Empty", "outbounds": ["direct", "gone"]},
+            {"type": "trojan", "tag": "A", "server": "a.example.com", "server_port": 443,
+             "password": "p", "tls": {"enabled": True, "server_name": "a.example.com"}},
+        ]}
+        obs, err = self.entries(body, "sing-box")
+        self.assertEqual([ob["tag"] for ob in obs], ["sub-A"])
+        self.assertIn("provider group 'Empty' has no usable member", err)
+
+    def test_a_group_tag_colliding_with_a_server_is_still_kept(self):
+        body = {"outbounds": [
+            {"type": "selector", "tag": "Auto", "outbounds": ["Auto"]},
+            {"type": "trojan", "tag": "Auto", "server": "a.example.com", "server_port": 443,
+             "password": "p", "tls": {"enabled": True, "server_name": "a.example.com"}},
+        ]}
+        obs, _ = self.entries(body, "sing-box")
+        self.assertEqual([ob["tag"] for ob in obs], ["sub-Auto", "sub-Auto-2"])
+        self.assertEqual(obs[1]["outbounds"], ["sub-Auto"])
+
+    def test_xray_balancer_becomes_one_selectable_outbound(self):
+        config = _xray_config("🇩🇪 Frankfurt", _xray_vless("de.example.com"))
+        config["routing"]["balancers"] = [
+            {"tag": "🌐 Авто-Выбор", "selector": ["proxy"]},
+            {"tag": "Elsewhere", "selector": ["^not-this$"]},
+        ]
+        obs, _ = self.entries([config], "xray")
+        self.assertEqual([ob["tag"] for ob in obs], ["sub-Frankfurt", "sub-Авто-Выбор"])
+        # The balancer is the exit it would dial, under its own name: one selectable row.
+        self.assertEqual({k: v for k, v in obs[1].items() if k != "tag"},
+                         {k: v for k, v in obs[0].items() if k != "tag"})
+        self.assertNotIn("Elsewhere", [ob["tag"] for ob in obs])
+
     def test_not_json_or_neither(self):
         self.assertIsNone(proxy_parsing.json_subscription_entries(_make_b64_payload(VLESS_URI)))
         self.assertIsNone(proxy_parsing.json_subscription_entries(b"[1, 2]"))
