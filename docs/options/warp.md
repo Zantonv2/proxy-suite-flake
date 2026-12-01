@@ -191,15 +191,17 @@ Its operator sees your private key\.
 With “failover”: go back to an earlier device once it works again\.
 
 **Type:** boolean\
-**Default:** `true`
+**Default:** `false`
 
 <a id="services-proxy-suite-warp-group-strategy"></a>
 ## services\.proxy-suite\.warp\.group\.strategy
 
-How the “warp” group of several devices picks one; see ` proxy.groups `\.
+How the “warp” group of several devices picks one; see ` proxy.groups `\. The default
+stays on the first device: automatic movement is opt-in, so nothing rotates behind
+the user’s back\.
 
 **Type:** one of “failover”, “urltest”, “selector”\
-**Default:** `"failover"`
+**Default:** `"selector"`
 
 <a id="services-proxy-suite-warp-instances"></a>
 ## services\.proxy-suite\.warp\.instances

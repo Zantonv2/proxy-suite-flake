@@ -157,6 +157,44 @@ class UnitTests(unittest.TestCase):
         self.assertEqual([row["tag"] for row in payload["rows"]], ["tun-home"])
         self.assertIn("TUN inventory", payload["summary"])
 
+    def test_fallback_rows_show_a_tag_once_and_drop_removed_entries(self):
+        self.inventory("proxy-suite-tun", {
+            "tags": ["home", "home-1", "us", "us-1"],
+            "sources": {"home": "group", "home-1": "sub:a", "us": "group", "us-1": "sub:a"},
+            "pinned": "",
+            "selection": "first",
+            "groups": {
+                "home": {"strategy": "urltest", "members": ["home-1"], "pinned": ""},
+                "us": {"strategy": "failover", "members": ["home-1", "us-1", "gone"], "pinned": ""},
+            },
+            "top": ["home", "us"],
+            "url": "https://example.invalid/generate_204",
+        })
+        with mock.patch.object(
+            daemon, "run_proxy_ctl", return_value=(json.dumps([[], ""]), None)
+        ):
+            payload = daemon.build_outbounds(
+                self.cfg, {"proxy": {"active": False}, "tun": {"active": True}}
+            )
+        # home-1 is in both groups: one row, under the first. "gone" is no longer an
+        # inventory tag: a removed subscription entry must not survive as a phantom.
+        self.assertEqual(
+            [row["tag"] for row in payload["rows"]],
+            ["home", "home-1", "us", "us-1"],
+        )
+
+    def test_mark_rows_paints_only_one_row_current_when_a_tag_repeats(self):
+        rows = [
+            {"tag": "home-1", "parent": "", "mark": ""},
+            {"tag": "home-1", "parent": "", "mark": ""},
+        ]
+        marked = daemon.mark_rows(
+            rows,
+            {"groups": {}, "pinned": "", "disabled": []},
+            {"pinnedTag": "", "currentTag": "home-1"},
+        )
+        self.assertEqual([row["current"] for row in marked], [True, False])
+
     def test_inventory_whitelist_drops_unknown_keys(self):
         clean = daemon.sanitize_inventory({
             "tags": ["a"],
@@ -402,9 +440,28 @@ class UnitTests(unittest.TestCase):
         )
         self.assertIsNone(snapshot["outbounds"]["inventories"]["tun"])
 
-    def test_pin_rejects_unknown_group_member_and_tag_as_invalid_args(self):
+    def test_pin_resolves_a_removed_autogroup_to_the_top_level(self):
         self.inventory()
-        for tag, group in (("home-1", "nope"), ("nope", "home"), ("nope", "")):
+        calls = []
+        with mock.patch.object(
+            daemon, "run_proxy_ctl", side_effect=lambda cfg, argv, timeout=60.0: (calls.append(argv) or ("", None))
+        ):
+            daemon.pin_sync(self.cfg, "home-1", "auto")
+        # "auto" is gone; the server still selects directly, with no group dependency.
+        self.assertEqual(calls, [["proxy", "pin", "home-1"]])
+
+    def test_pin_keeps_a_group_the_backend_still_has(self):
+        self.inventory()
+        calls = []
+        with mock.patch.object(
+            daemon, "run_proxy_ctl", side_effect=lambda cfg, argv, timeout=60.0: (calls.append(argv) or ("", None))
+        ):
+            daemon.pin_sync(self.cfg, "home-1", "home")
+        self.assertEqual(calls, [["proxy", "pin", "home-1", "--in", "home"]])
+
+    def test_pin_rejects_unknown_member_and_tag_as_invalid_args(self):
+        self.inventory()
+        for tag, group in (("nope", "home"), ("nope", ""), ("nope", "auto")):
             with self.assertRaises(daemon.InvalidArgs):
                 daemon.pin_sync(self.cfg, tag, group)
 
@@ -565,11 +622,11 @@ async def smoke_assertions(name: str, object_path: str, log: Path, state: Path):
         "org.freedesktop.DBus.Error.InvalidArgs", lambda: iface.call_set_mode("nope")
     )
     await expect_error(
-        "org.freedesktop.DBus.Error.InvalidArgs", lambda: iface.call_pin("home-1", "nope")
-    )
-    await expect_error(
         "org.freedesktop.DBus.Error.InvalidArgs", lambda: iface.call_pin("nope", "")
     )
+    # A removed autogroup is not an argument error: the named server selects at top level,
+    # so a stale "auto"/"home" still lands on the server the caller picked.
+    await iface.call_pin("home-1", "nope")
     await expect_error(
         "org.freedesktop.DBus.Error.Unavailable",
         lambda: iface.call_set_mode("whitelist"),
@@ -596,6 +653,7 @@ async def smoke_assertions(name: str, object_path: str, log: Path, state: Path):
     bus.disconnect()
 
     lines = log.read_text().splitlines()
+    assert "proxy pin home-1" in lines, lines
     assert "proxy pin home-1 --in home" in lines, lines
     assert "start proxy-suite-tun.service" in lines, lines
     assert "stop proxy-suite-tun.service" in lines, lines

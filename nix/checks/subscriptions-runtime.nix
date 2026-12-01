@@ -271,6 +271,13 @@ in
     (
       assert pkgs.lib.hasInfix ''if [ "$SUB_CACHE_CHANGED" -eq 1 ]; then'' subscriptionOnlyUpdateScript;
       assert pkgs.lib.hasInfix "/bin/cmp -s" subscriptionOnlyUpdateScript;
+      # A changed cache still restarts only when the selected outbound itself changed;
+      # otherwise the refresh keeps the running config and reports that.
+      assert pkgs.lib.hasInfix "_proxy_suite_selection_fingerprint" subscriptionOnlyUpdateScript;
+      assert pkgs.lib.hasInfix "SELECTION_BEFORE=$(_proxy_suite_selection_fingerprint"
+        subscriptionOnlyUpdateScript;
+      assert pkgs.lib.hasInfix "the selected outbound did not, so the proxy is not restarted"
+        subscriptionOnlyUpdateScript;
       true
     )
     (

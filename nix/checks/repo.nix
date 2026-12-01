@@ -541,8 +541,8 @@ in
     );
 
   # Group resolution, as outbound-groups.jq builds the sing-box groups: a failover group is a
-  # selector only where the watcher drives it; unwatched (the TUN and per-app instances) it is
-  # sing-box's urltest with the churn guard, so it moves only when the member in use dies.
+  # selector whether a watcher drives it or not. Unwatched (the TUN and per-app instances) it
+  # stays on its first usable member; there is no silent urltest substitution.
   outbound-groups-jq =
     pkgs.runCommand "proxy-suite-outbound-groups-jq-check" { nativeBuildInputs = [ pkgs.jq ]; }
       ''
@@ -558,14 +558,16 @@ in
           "strategy": "failover", "failback": false, "interval": null}}'
         URLTEST='{"g": {"outbounds": ["a", "b"], "subscriptions": [], "match": [],
           "strategy": "urltest", "failback": false, "interval": null}}'
-        # Nothing watches the group: urltest, the guard tolerance, and the failover 30s interval
-        # so death is still noticed; urltest leaves interrupt_exist_connections off.
+        # Nothing watches the group: a selector on its first usable member. It does not move
+        # on its own and does not become urltest (the old silent substitution).
         resolve "$FAILOVER" false \
-          | jq -e '.outbounds[0] | .type == "urltest" and .tolerance == 50000
-              and .interval == "30s" and (has("interrupt_exist_connections") | not)' > /dev/null
-        # Watched: the selector the watcher switches, cutting a member it leaves.
+          | jq -e '.outbounds[0] | .type == "selector" and .default == "a"
+              and (has("interrupt_exist_connections") | not)' > /dev/null
+        # Watched: the same selector; the watcher is what may move it, and only because the
+        # group was explicitly configured with strategy = "failover".
         resolve "$FAILOVER" true \
-          | jq -e '.outbounds[0] | .type == "selector" and .interrupt_exist_connections == true' > /dev/null
+          | jq -e '.outbounds[0] | .type == "selector" and .default == "a"
+              and (has("interrupt_exist_connections") | not)' > /dev/null
         # A urltest group is untouched: it picks the fastest, by proxy.urlTest.tolerance, either way.
         resolve "$URLTEST" false \
           | jq -e '.outbounds[0] | .type == "urltest" and .tolerance == 50 and .interval == "3m"' > /dev/null

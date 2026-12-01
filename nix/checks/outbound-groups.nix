@@ -1,5 +1,6 @@
 # proxy.groups and "failover" selection, as the module evaluates them. The start-time
 # resolution itself is the outbound-disabled check (repo.nix); the watcher is proxy-ctl's.
+# A failover group is only watched when explicitly configured; the top level never is.
 {
   pkgs,
   checkLib,
@@ -78,10 +79,13 @@ let
             url = "http://second.example.com:8080";
           }
         ];
-        groups.pool.outbounds = [
-          "primary"
-          "second"
-        ];
+        groups.pool = {
+          outbounds = [
+            "primary"
+            "second"
+          ];
+          strategy = "failover"; # explicit: this is what the TUN watcher drives
+        };
         priority.pool = 1;
       };
     }
@@ -107,10 +111,13 @@ let
             url = "http://second.example.com:8080";
           }
         ];
-        groups.pool.outbounds = [
-          "primary"
-          "second"
-        ];
+        groups.pool = {
+          outbounds = [
+            "primary"
+            "second"
+          ];
+          strategy = "failover";
+        };
       };
     }
   ];
@@ -125,19 +132,20 @@ in
       assert builtins.elem "proxy-suite-socks.service" unit.bindsTo;
       assert pkgs.lib.hasInfix "proxy groups watch" unit.serviceConfig.ExecStart;
       assert pkgs.lib.hasInfix ''"outbounds":["primary","second"]'' script;
-      assert pkgs.lib.hasInfix "interrupt_exist_connections:true" script;
-      # Unwatched (the TUN instances), a failover group becomes sing-box's urltest with the
-      # guard tolerance, so only a dead member is replaced.
+      # The top-level "failover" wrapper is a plain selector now: it stays on its first pick
+      # until a pin or a front end switches it, and it never becomes urltest.
+      assert pkgs.lib.hasInfix ''{type:"selector",tag:"proxy"'' script;
+      assert !(pkgs.lib.hasInfix ''{type:"urltest",tag:"proxy"'' script);
+      # The failover-guard arg is kept for the jq call, but no group takes urltest just
+      # because it is unwatched.
       assert pkgs.lib.hasInfix "--argjson failoverTolerance 50000" script;
-      # The top-level failover wrapper (selection = "failover") gets the same guard where
-      # nothing watches it, instead of proxy.urlTest.tolerance.
-      assert pkgs.lib.hasInfix "--argjson tolerance 50000" script;
       # A chain may go through a group: the detour stage takes the group names as hops.
       assert pkgs.lib.hasInfix "--argjson declared '[\"pool\"]'" script;
       true
     )
 
-    # watchTun=false (the default): the TUN keeps urltest, with no Clash API and no watcher.
+    # watchTun=false (the default): the TUN keeps a selector on its first member, with no
+    # Clash API and no watcher. Nothing moves it, and no urltest is substituted silently.
     (
       assert !(plainTunConfig ? experimental);
       assert pkgs.lib.hasInfix "GROUPS_WATCHED=false" plainTunScript;

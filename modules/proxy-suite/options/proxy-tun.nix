@@ -45,11 +45,12 @@ in
         root's alone, and a watcher bound to that backend.
 
         Off (the default), the TUN instances carry no Clash API for groups and a failover group
-        works as sing-box's own `urltest` there. On a `proxy.tun.only` host this is what gives
-        the TUN true failover; nothing changes for accounts that leave it off.
+        stays on its first usable member: no watcher means no silent move, and `urltest` is
+        never substituted for it. On a `proxy.tun.only` host turn this on for true failover;
+        nothing changes for accounts that leave it off.
 
-        Only failover groups (and `proxy.selection = "failover"`) are watched. Requires the
-        sing-box or hybrid backend.
+        Only groups explicitly configured with `strategy = "failover"` are watched; the top
+        level is never moved by the watcher. Requires the sing-box or hybrid backend.
       '';
     };
   };

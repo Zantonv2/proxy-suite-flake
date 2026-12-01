@@ -1,9 +1,13 @@
 # Group outbounds and fail over
 
 A group is one tag standing for several outbounds. Whatever names the group (a routing rule,
-a chain, a pin, the top-level pick) uses whichever member the group picks. The usual reason
-is failover: when one exit stops carrying traffic, move to the next within seconds instead of
-waiting for someone to notice.
+a chain, a pin, the top-level pick) uses whichever member the group picks. A group stays on
+its first usable member (or the member you pin) and only moves when you ask it to; automatic
+failover and urltest are opt-in, never defaults.
+
+Why: every automatic move re-homes new connections to another exit IP and cuts chained hops,
+which breaks logins, calls and downloads that span it. A dead member is reported in Status;
+it is not silently routed around.
 
 ## A failover group
 
@@ -16,7 +20,10 @@ services.proxy-suite = {
       { tag = "de-vps"; urlFile = "/run/secrets/de-vps-url"; }
       { tag = "nl-vps"; urlFile = "/run/secrets/nl-vps-url"; }
     ];
-    groups.eu.outbounds = [ "de-vps" "nl-vps" ]; # de-vps first, nl-vps when it fails
+    groups.eu = {
+      outbounds = [ "de-vps" "nl-vps" ]; # de-vps first, nl-vps only if you opt in
+      strategy = "failover";            # explicit: let the watcher move on a failed test
+    };
   };
 };
 ```
@@ -29,16 +36,16 @@ Each group has a `strategy`:
 
 | Strategy | Picks |
 |---|---|
-| `failover` (default) | The first member that works, in order. With `failback` (on by default) it goes back to an earlier member once that has worked three checks in a row. |
-| `urltest` | The fastest member, switching only when another is faster by `proxy.urlTest.tolerance`. |
-| `selector` | The first member, or the one you pick. |
+| `selector` (default) | The first member, or the one you pick. It stays there until a pin moves it; a dead member is not routed around. |
+| `failover` | Opt in to the watcher moving off a member that fails a health check. `failback` (off by default) goes back to an earlier member once it has worked three checks in a row. |
+| `urltest` | Opt in to sing-box picking the fastest member, switching only when another is faster by `proxy.urlTest.tolerance`. |
 
-Failover is driven by `proxy-suite-outbound-groups`, which tests the members every `interval`
-(30 s by default) and switches through sing-box's Clash API. A member is down after two
-failed tests in a row. Watchdogs that already watch a tunnel (the AmneziaWG watchdog, the
+`failover` is driven by `proxy-suite-outbound-groups`, which tests the members every
+`interval` (30 s by default) and switches through sing-box's Clash API. A member is down after
+two failed tests in a row. Watchdogs that already watch a tunnel (the AmneziaWG watchdog, the
 sing-box WARP tunnel) tell it at the first sign of trouble, so their outbounds are dropped
-within seconds. Connections still open on the dropped member are cut, so clients reconnect
-through the next one.
+within seconds. A watcher move does not cut existing connections: new ones go to the new
+member, the old ones finish or fail on their own.
 
 A failback — going back to an earlier member only because it works again — is a preference,
 not a rescue, so it waits while the group still carries connections. The watcher asks the
@@ -48,23 +55,20 @@ each pass. The switch happens as soon as the last download or stream through the
 If the API cannot be read the switch goes ahead anyway, logged once, rather than holding the
 group on a guess.
 
-Groups need the sing-box or hybrid backend. The TUN instances of sing-box have no Clash API,
-so there a failover group works as `urltest`.
+Groups need the sing-box or hybrid backend. The TUN instances of sing-box have no Clash API:
+there a `failover` group is a selector on its first usable member too, not a silent
+`urltest`. Turn on `proxy.tun.watchGroups` if you want the TUN watcher.
 
 ## Selection is sticky
 
-A group picks at start — the first usable member in order for `failover`, the fastest for
-`urltest` — and moves only to stay connected, not to improve the pick. A faster member does not
-replace a working one: a switch re-homes every new connection to another exit IP and cuts
-chained hops, which breaks logins, calls and downloads that span it. A pin still picks by hand.
+A group picks at start — the first usable member in order for `selector` and `failover`, the
+fastest for `urltest` — and moves only when you ask, not to improve the pick. A faster member
+does not replace a working one. A pin still picks by hand and switches live where the selector
+is exposed.
 
-The TUN and per-app instances have no Clash API and run a `failover` group as sing-box's own
-`urltest`, so they need a guard: `proxy.failoverTolerance` (50 s) sits far above any real delay
-difference, so the probe cannot prefer another working member and the group moves only when the
-one in use fails its check. `urltest` groups keep `proxy.urlTest.tolerance`. sing-box's
-`urltest` leaves `interrupt_exist_connections` off, so a switch keeps established inbound
-connections but cuts chained hops; watched instances switch through the Clash API and ignore
-the guard.
+The TUN and per-app instances have no Clash API and keep a `failover` group as a selector on
+its first member, never sing-box's own `urltest`. Turn on `proxy.tun.watchGroups` for their
+watcher; `proxy.failoverTolerance` is no longer used.
 
 ## Members from subscriptions and patterns
 
@@ -83,23 +87,27 @@ services.proxy-suite.proxy = {
 Listed `outbounds` come first, in their order; members pulled in by `subscriptions` or `match`
 follow, ordered by `proxy.priority`.
 
-## Failover at the top level, and priority
+## The top level, and priority
 
-`proxy.selection = "failover"` treats the top level like a failover group. Its order comes
-from `proxy.priority`, lower first; anything not listed follows in its usual order:
+The top level is never watched. `proxy.selection = "first"` (the default) holds a single
+outbound; `"selector"` exposes every tag to a live pin; `"failover"` is kept so old
+configurations evaluate and now behaves like `"selector"` — it does not move on its own.
+A dead member is a Status error, not a silent hop. Order comes from `proxy.priority`, lower
+first; anything not listed follows in its usual order:
 
 ```nix
 services.proxy-suite.proxy = {
   enable = true;
-  selection = "failover";
+  selection = "first";
   priority = { eu = 10; warp = 20; };
 };
 ```
 
 ## Several WARP devices
 
-One WARP device is one key and one session. With several, `warp` becomes a failover group of
-them, so rules and pins that name `warp` keep working and fail over:
+One WARP device is one key and one session. With several, `warp` becomes a group of them, so
+rules and pins that name `warp` keep working. It stays on the first device by default; set
+`warp.group.strategy = "failover"` to let the watcher move on a failed test:
 
 ```nix
 services.proxy-suite = {
@@ -135,7 +143,8 @@ other; a different endpoint for each, or a member that is not WARP, does.
 
 ```sh
 proxy-ctl proxy outbounds                          # the tree: groups, members, what each uses
-proxy-ctl proxy groups add eu de-vps nl-vps        # a failover group
+proxy-ctl proxy groups add eu de-vps nl-vps        # a selector group (stable)
+proxy-ctl proxy groups add eu de-vps nl-vps --strategy failover
 proxy-ctl proxy groups add fast --sub provider --strategy urltest
 proxy-ctl proxy groups members eu add pl-vps
 proxy-ctl proxy pin nl-vps --in eu                 # hold eu on nl-vps

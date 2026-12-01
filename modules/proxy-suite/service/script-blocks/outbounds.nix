@@ -916,7 +916,7 @@ let
             fi
             if ! GROUP_JSON=$(_proxy_suite_read_source "$GROUP_FILE" | ${jq} -ce '
               {outbounds: (.outbounds // []), subscriptions: (.subscriptions // []), match: (.match // []),
-               strategy: (.strategy // "failover"), failback: (.failback == true), interval: (.interval // null),
+               strategy: (.strategy // "selector"), failback: (.failback == true), interval: (.interval // null),
                runtime: true}
               | select(.strategy | IN("failover", "urltest", "selector"))
               | select([.outbounds, .subscriptions, .match] | all(type == "array" and all(type == "string")))
@@ -1124,34 +1124,13 @@ let
                 ''OUTBOUNDS_JSON=$(${jq} --arg t "$PROXY_TAG" '[{type:"selector",tag:"proxy",outbounds:[$t],default:$t}] + .' <<< "$OUTBOUNDS_JSON")''
             }
           ''
-        else if selectionMode == "failover" then
+        else if selectionMode == "selector" || selectionMode == "failover" then
           ''
-            # Every tag, so a pin reaches any of them live; proxy-suite-outbound-groups moves
-            # it along the selectable ones, cutting what the failed one still carried.
-            TAGS=$(${jq} '[.[].tag]' <<< "$OUTBOUNDS_JSON")
-            DEFAULT_TAG="$PINNED_OUTBOUND"
-            if [ -z "$DEFAULT_TAG" ]; then
-              DEFAULT_TAG=$(${jq} -r '.[0]' <<< "$SELECTABLE_TAGS_JSON")
-            fi
-            if [ -z "$PINNED_OUTBOUND" ] && [ "''${GROUPS_WATCHED:-true}" != true ]; then
-              # No Clash API here for the watcher to drive: sing-box's own urltest instead.
-              # Failover is sticky: the guard tolerance dwarfs any real delay difference, so a
-              # working exit is never beaten and only a dead one is replaced.
-              WRAPPER=$(${jq} -n \
-                --slurpfile tags <(printf '%s' "$SELECTABLE_TAGS_JSON") \
-                --arg url ${lib.escapeShellArg proxyCfg.urlTest.url} \
-                --argjson tolerance ${toString proxyCfg.failoverTolerance} \
-                '{type:"urltest",tag:"proxy",outbounds:$tags[0],url:$url,interval:"30s",tolerance:$tolerance}')
-            else
-              WRAPPER=$(${jq} -n \
-                --slurpfile tags <(printf '%s' "$TAGS") \
-                --arg default "$DEFAULT_TAG" \
-                '{type:"selector",tag:"proxy",outbounds:$tags[0],default:$default,interrupt_exist_connections:true}')
-            fi
-            OUTBOUNDS_JSON=$(${jq} --slurpfile w <(printf '%s' "$WRAPPER") '$w + .' <<< "$OUTBOUNDS_JSON")
-          ''
-        else if selectionMode == "selector" then
-          ''
+            # "failover" no longer moves on its own. It used to be a selector the watcher
+            # hopped on a failed health check (and back, with failback), which dropped every
+            # connection each cycle; with no watcher it silently became urltest. It is a
+            # selector now, exactly like "selector": the first pick stays until a pin or a
+            # front end switches it, and a dead member shows in Status instead of hiding a hop.
             TAGS=$(${jq} '[.[].tag]' <<< "$OUTBOUNDS_JSON")
             DEFAULT_TAG="$PINNED_OUTBOUND"
             if [ -z "$DEFAULT_TAG" ]; then

@@ -432,15 +432,9 @@ Which IP versions to resolve\. Use ` ipv4_only ` if the uplink has no IPv6\. sin
 <a id="services-proxy-suite-proxy-failovertolerance"></a>
 ## services\.proxy-suite\.proxy\.failoverTolerance
 
-The “do not churn” guard, in milliseconds: how much slower the member in use may be than
-another before a failover group replaces it where nothing watches the group (the TUN and
-per-app instances, where sing-box’s own urltest is the group)\. It is not a quality knob\.
-At 50000 no working member can beat the one in use, so the group moves only when that
-member fails its check\. Watched instances switch through the Clash API and ignore this\.
-
-Kept at or below 50000 because sing-box stores the tolerance as an unsigned 16-bit
-number and adds the member’s measured delay to it: the URL test times out at 15 s, so a
-larger guard would wrap around and let a fast member replace a slow one\.
+No longer used\. It was the “do not churn” guard for a failover group where nothing
+watched it; such a group is now a plain selector, not sing-box’s urltest, so there is
+no latency ranking to guard\. Kept so existing configurations evaluate\.
 
 **Type:** integer between 1 and 50000 (both inclusive)\
 **Default:** `50000`\
@@ -515,14 +509,17 @@ Member tags, in order: the failover order\. Any outbound or group tag\.
 
 How the group picks a member:
 
- - “failover”: the first member that works, in order; moves on within seconds of a
-   failure\.
- - “urltest”: the fastest; ` proxy.urlTest.tolerance ` keeps it from switching over
-   small differences\.
- - “selector”: the first member, or the one picked by hand\.
+ - “selector” (default): the first member, or the one picked by hand\. It stays
+   put until a pin switches it\.
+ - “failover”: opt in to the group watcher moving off a member that fails a
+   health check\. A watcher move is the only automatic one; on a TUN instance
+   without ` proxy.tun.watchGroups ` it is a selector too, never a silent
+   urltest\.
+ - “urltest”: opt in to sing-box picking the fastest; ` proxy.urlTest.tolerance `
+   keeps it from switching over small differences\.
 
 **Type:** one of “failover”, “urltest”, “selector”\
-**Default:** `"failover"`
+**Default:** `"selector"`
 
 <a id="services-proxy-suite-proxy-groups-name-subscriptions"></a>
 ## services\.proxy-suite\.proxy\.groups\.\<name>\.subscriptions
@@ -1260,15 +1257,17 @@ How to pick an outbound among the top-level ones: groups and outbounds in no gro
  - “first”: the pinned one, or else the first available\.
  - “selector”: pick by hand\.
  - “urltest”: the fastest, unless one is pinned\.
- - “failover”: the first one that works, in ` priority ` order; moves on within seconds
-   of a failure and comes back once the earlier one works again\. sing-box and hybrid only\.
+ - “failover”: a selector like “selector”; it no longer moves on its own\. It used to
+   let the group watcher hop the top level on a failed test (and back, with failback),
+   which dropped every connection each cycle; now a dead member is a Status error, not
+   a silent switch\. Kept so existing configurations evaluate\. sing-box and hybrid only\.
 
 ` proxy-ctl proxy pin ` works in every mode and survives restarts\. On sing-box, “selector”,
 “urltest” and “failover” switch without restarting the backend\.
 
 **Type:** one of “first”, “selector”, “urltest”, “failover”\
 **Default:** `"first"`\
-**Example:** `"failover"`
+**Example:** `"selector"`
 
 <a id="services-proxy-suite-proxy-selectionexclude"></a>
 ## services\.proxy-suite\.proxy\.selectionExclude
@@ -1655,11 +1654,12 @@ loopback API (127\.0\.0\.1:19181, per-app TUN 19180) with a secret drawn per sta
 root’s alone, and a watcher bound to that backend\.
 
 Off (the default), the TUN instances carry no Clash API for groups and a failover group
-works as sing-box’s own ` urltest ` there\. On a ` proxy.tun.only ` host this is what gives
-the TUN true failover; nothing changes for accounts that leave it off\.
+stays on its first usable member: no watcher means no silent move, and ` urltest ` is
+never substituted for it\. On a ` proxy.tun.only ` host turn this on for true failover;
+nothing changes for accounts that leave it off\.
 
-Only failover groups (and ` proxy.selection = "failover" `) are watched\. Requires the
-sing-box or hybrid backend\.
+Only groups explicitly configured with ` strategy = "failover" ` are watched; the top
+level is never moved by the watcher\. Requires the sing-box or hybrid backend\.
 
 **Type:** boolean\
 **Default:** `false`

@@ -849,7 +849,7 @@ def _outbound_choices():
 
 
 def _group_choices():
-    return {g: f"group: {_s(i.get('strategy') or 'failover')}" for g, i in _outbound_groups().items()}
+    return {g: f"group: {_s(i.get('strategy') or 'selector')}" for g, i in _outbound_groups().items()}
 
 
 def _inbound_link_choices():
@@ -1557,17 +1557,78 @@ def _active_group(inventory, current):
         (parent for _depth, tag, parent in _outbound_tree(inventory) if tag == current and parent),
         "",
     )
+
+
+def _resolve_selected_server(inventory, tag, nows=None):
+    """Follow a group down to the server it currently uses.
+
+    The top-level `proxy` selector may hold a group (sing-box has no selector for a
+    group-free config): `currentTag` is the server a front end highlights, so a group
+    tag is resolved to its member. A group's own pin wins; without one, what Clash says
+    it uses now; without Clash, the first usable member, which is the selector default.
+    """
+    groups = inventory.get("groups") or {}
+    seen = set()
+    while tag and tag in groups and tag not in seen:
+        seen.add(tag)
+        info = groups.get(tag) or {}
+        nxt = _s(info.get("pinned") or "")
+        if not nxt:
+            if nows is None:
+                nows = _group_nows()
+            nxt = _s(nows.get(tag) or "")
+        if not nxt:
+            members = info.get("members") or []
+            nxt = _s(members[0]) if members else ""
+        tag = nxt
+    return tag
+
+
+def _first_selected_server(inventory, nows=None):
+    """The server proxy.selection=first dials when nothing is pinned.
+
+    Mirrors the start script: the first top-level pick that is neither excluded nor
+    disabled, a group resolved to its own current member.
+    """
+    excluded = set(inventory.get("excluded") or [])
+    disabled = set(inventory.get("disabled") or [])
+    groups = inventory.get("groups") or {}
+    for raw in inventory.get("top") or inventory.get("tags") or []:
+        tag = _s(raw)
+        if not tag or tag in excluded or tag in disabled:
+            continue
+        if tag in groups:
+            resolved = _resolve_selected_server(inventory, tag, nows)
+            if resolved and resolved not in disabled:
+                return resolved
+            continue
+        return tag
+    return ""
+
+
 # --- end dbus-api ------------------------------------------------------------
 
 
 def _status_json():
     snapshot = _status_snapshot()
     inventory = _outbound_inventory()
-    current = _outbound_current() if snapshot["proxy"]["active"] else ""
-    if snapshot["proxy"]["active"]:
+    active = snapshot["proxy"]["active"]
+    # Resolving a group reads Clash once; an inactive proxy has no answer to give.
+    nows = {} if not active else None
+    current = _outbound_current() if active else ""
+    if current:
+        current = _resolve_selected_server(inventory, current, nows)
+    pinned = _s(inventory.get("pinned") or "")
+    # A successful select must never read back as "", even while the backend restarts or
+    # Clash cannot answer: the pin is the caller's own choice, then selection's first pick.
+    if not current and pinned:
+        current = _resolve_selected_server(inventory, pinned, nows) or pinned
+    if not current:
+        current = _first_selected_server(inventory, nows)
+    if active:
         snapshot["outbound"] = _status_outbound(inventory, current) or ""
     # dbus-api: machine-readable outbound fields; `outbound` stays the display sentence.
-    snapshot["pinnedTag"] = _s(inventory.get("pinned") or "")
+    snapshot["pinnedTag"] = pinned
     snapshot["currentTag"] = current
     snapshot["currentGroup"] = _active_group(inventory, current)
     snapshot["autoproxy"] = _status_autoproxy()
@@ -2541,19 +2602,35 @@ def _boot_delays():
 def _outbound_tree(inventory):
     """[(depth, tag, parent group or "")] in display order: the top level, each group's members under it.
 
-    An inventory from before groups has no "top": every tag is top level then.
+    A tag is shown once, under the first group that holds it: a server can be a member of
+    more than one manual group (home and us, say), and a row per membership would paint
+    the same selected server as current several times. A member no longer in the
+    inventory's tags is dropped: a removed subscription entry must not survive as a
+    phantom row. An inventory from before groups has no "top": every tag is top level then.
     """
     groups = inventory.get("groups") or {}
+    tags = inventory.get("tags") or []
+    known = {_s(t) for t in tags} | {_s(g) for g in groups} if tags else None
     rows = []
+    seen = set()
 
     def walk(tag, depth, parent, path):
+        if tag in seen:
+            return
+        seen.add(tag)
         rows.append((depth, tag, parent))
         if tag in groups and tag not in path:
             for member in groups[tag].get("members") or []:
-                walk(_s(member), depth + 1, tag, (*path, tag))
+                member = _s(member)
+                if known is not None and member not in known:
+                    continue
+                walk(member, depth + 1, tag, (*path, tag))
 
-    for tag in inventory.get("top") or inventory.get("tags") or []:
-        walk(_s(tag), 0, "", ())
+    for raw in inventory.get("top") or tags:
+        tag = _s(raw)
+        if known is not None and tag not in known:
+            continue
+        walk(tag, 0, "", ())
     return rows
 
 
@@ -2595,7 +2672,7 @@ def _outbounds_list():
             mark = "-"
         if tag in groups:
             info = groups[tag]
-            source = f"group: {_s(info.get('strategy') or 'failover')}"
+            source = f"group: {_s(info.get('strategy') or 'selector')}"
             notes = [f"pinned {_s(info['pinned'])}"] if info.get("pinned") else [f"using {nows[tag]}"] if nows.get(tag) else []
         else:
             source = _s(sources.get(tag) or "-")
@@ -3027,10 +3104,11 @@ def _duration(text, fallback=30.0):
 
 
 class GroupWatch:
-    """Moves failover groups, and "failover" selection, to the first member that works.
+    """Moves explicitly configured failover groups to the first member that works.
 
-    Every group is tested on its interval; a hint (a file a watchdog touches in health/, named
-    after the outbound it saw fail) tests that outbound at once. A member is down after
+    The top level is never watched: only a group whose strategy is "failover" (an opt-in)
+    is moved. Every watched group is tested on its interval; a hint (a file a watchdog
+    touches in health/, named after the outbound it saw fail) tests that outbound at once. A member is down after
     GROUP_MISSES_DOWN failed tests in a row, or one failed test right after a hint; one that was
     down is up again after GROUP_PASSES_UP passes. With failback the group goes back to an
     earlier member once it is up; without, it stays until its member goes down. Pinned groups
@@ -3078,18 +3156,15 @@ class GroupWatch:
 
     @staticmethod
     def watched(inventory):
-        """{group: info} to watch, with "proxy" standing for the top level when its selection is failover."""
-        groups = {g: dict(v) for g, v in (inventory.get("groups") or {}).items() if isinstance(v, dict)}
-        if inventory.get("selection") == "failover":
-            skip = set(inventory.get("excluded") or []) | set(inventory.get("disabled") or [])
-            groups["proxy"] = {
-                "strategy": "failover",
-                "failback": True,
-                "interval": "30s",
-                "members": [t for t in inventory.get("top") or [] if t not in skip],
-                "pinned": _s(inventory.get("pinned") or ""),
-            }
-        return groups
+        """{group: info} to watch: the explicit failover groups, and nothing else.
+
+        The top level is deliberately not watched. It used to be, whenever
+        proxy.selection was "failover": one failed health check moved the shared selector
+        to the next outbound and failback moved it back, so every test cycle dropped every
+        connection. Selection now stays on the one the user is on; a dead member is a
+        Status error, not a silent hop.
+        """
+        return {g: dict(v) for g, v in (inventory.get("groups") or {}).items() if isinstance(v, dict)}
 
     @staticmethod
     def inner_first(groups):
@@ -3431,7 +3506,7 @@ def _groups_list():
     members_state = _group_state().get("members") or {}
     disabled = set(_outbound_disabled())
     for name, info in groups.items():
-        strategy = _s(info.get("strategy") or "failover")
+        strategy = _s(info.get("strategy") or "selector")
         notes = [strategy]
         if strategy == "failover" and info.get("failback") is False:
             notes.append("no failback")

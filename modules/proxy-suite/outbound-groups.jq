@@ -4,10 +4,10 @@
 # outbound or group it chains through}}.
 # Args: $groups {name: {outbounds, subscriptions, match, strategy, failback, interval}},
 # $priority {tag: n}, $disabled [tags], $pins {group: member}, $url, $interval, $tolerance,
-# $failoverTolerance (proxy.failoverTolerance, the "do not churn" guard a failover group gets
-# when nothing watches it), $watched: whether proxy-suite-outbound-groups drives this instance's
-# failover groups through its Clash API. Without it (the TUN instances) a failover group is
-# sing-box's own urltest, and only that guard keeps it from switching to a faster member.
+# $failoverTolerance (kept for compatibility; unused now that no group becomes urltest just by
+# being unwatched), $watched: whether proxy-suite-outbound-groups drives this instance's
+# failover groups through its Clash API. A failover group is a selector either way; the watcher
+# is what may move it, and only because the group opted in with strategy = "failover".
 #
 # Output: {groups: {name: {strategy, failback, interval, members, listed, pinned}}, outbounds: [the
 # sing-box group outbounds], top: [what the top level picks among, in order], loops: [groups
@@ -76,7 +76,10 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
 
 | ([$members[]] | add // [] | unique) as $grouped
 | ([$tags[], $names[]] | map(select(. as $t | $grouped | index([$t]) | not))
-   | sort_by([$priority[.] // 1000000000, ($position[.] // $spots[.] // 1000000000)])) as $top
+   | sort_by([$priority[.] // 1000000000, ($position[.] // $spots[.] // 1000000000)])
+   # A tag cannot be both an outbound and a group, but a stale or hand-written
+   # inventory can still list it twice; the top level is one row per tag.
+   | reduce .[] as $t ([]; if index([$t]) == null then . + [$t] else . end)) as $top
 
 | (reduce $names[] as $g ({groups: {}, outbounds: [], warnings: [], errors: []};
     ($groups[$g]) as $cfg
@@ -107,18 +110,17 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
                      members: $all, listed: [($cfg.outbounds // [])[] | select(. != $g)],
                      pinned: $pinned, runtime: ($cfg.runtime // false)}
     | (if $empty then . else .outbounds += [
-        if ($cfg.strategy == "urltest" or ($cfg.strategy == "failover" and ($watched | not))) and $pinned == "" then
-          # An unwatched failover is sing-box's urltest too, but a failover must not move for
-          # quality: the guard tolerance (proxy.failoverTolerance) dwarfs any real delay
-          # difference, so only a member whose check fails - its history goes - is replaced.
-          # A urltest group keeps proxy.urlTest.tolerance: picking the fastest is its job.
+        if $cfg.strategy == "urltest" and $pinned == "" then
+          # Only an explicit "urltest" is sing-box's to move; it keeps proxy.urlTest.tolerance,
+          # because picking the fastest is its job.
           {type: "urltest", tag: $g, outbounds: $usable, url: $url, interval: $every,
-           tolerance: (if $cfg.strategy == "failover" then $failoverTolerance else $tolerance end)}
+           tolerance: $tolerance}
         else
-          # A pin holds any strategy, as the top-level pin does: a selector the Clash API switches.
+          # A failover group with no watcher is a selector too, not a silent urltest: it
+          # stays on its first usable member (or its pin) until the explicit watcher moves
+          # it. A pin holds any strategy, as the top-level pin does.
           {type: "selector", tag: $g, outbounds: $picks,
            default: (if $pinned != "" then $pinned else $usable[0] end)}
-          + (if $cfg.strategy == "failover" then {interrupt_exist_connections: true} else {} end)
         end] end)
   )) as $built
 

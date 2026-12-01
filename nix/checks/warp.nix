@@ -523,7 +523,8 @@ in
           "warp-1"
           "warp-2"
         ];
-      assert instancesCfg.proxy.groups.warp.strategy == "failover";
+      # Stable by default: several devices stay on the first, no rotation behind the user.
+      assert instancesCfg.proxy.groups.warp.strategy == "selector";
       true
     )
     # sing-box tunnels: the first on the usual ports, the next on its own, with its endpoint.

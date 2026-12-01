@@ -149,9 +149,10 @@ let
       inherit userControlAllows;
     }
   );
-  # `proxy-ctl proxy groups watch`: failover groups and "failover" selection, through the
-  # backend's Clash API. One unit per instance it drives, PartOf/BindsTo that backend alone: on
-  # a TUN-only host there is no socks unit to require, and the TUN watcher is the one that runs.
+  # `proxy-ctl proxy groups watch`: explicitly configured failover groups, through the
+  # backend's Clash API. The top level is never watched. One unit per instance it drives,
+  # PartOf/BindsTo that backend alone: on a TUN-only host there is no socks unit to require,
+  # and the TUN watcher is the one that runs.
   mkGroupsWatchUnit =
     {
       name,

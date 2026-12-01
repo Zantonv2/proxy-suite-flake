@@ -523,8 +523,8 @@ telegram, google, cloudflare, private and the like (pkgs/sing-geoip-extended.nix
     endpoints = [ ];
     generatorUrl = null;
     group = {
-      failback = true;
-      strategy = "failover";
+      failback = false;
+      strategy = "selector";
     };
     instances = null;
     obfuscation = ‹the Amnezia WARP preset (modules/proxy-suite/warp-obfuscation.nix): Jc 4, Jmin 40,

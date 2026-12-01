@@ -313,8 +313,14 @@ Two arguments, mapping one-to-one onto `proxy-ctl proxy pin <tag> --in <group>`:
 |---|---|---|---|
 | set | `""` | pin a top-level outbound | `proxy pin <tag>` |
 | set | set | pin a member inside a group | `proxy pin <tag> --in <group>` |
+| set | unknown | pin a top-level outbound | `proxy pin <tag>` |
 | `""` | `""` | unpin everything | `proxy unpin` |
 | `""` | set | unpin the group | `proxy unpin --in <group>` |
+
+A group the running inventory does not have resolves to the top-level pin, not to an
+`InvalidArgs`: an older front end may still name the removed `auto`/`home`/`whitelist`
+autogroups, and the server the caller picked must still select directly. An unknown tag,
+or a tag that is not a member of a group the inventory does have, is `InvalidArgs`.
 
 Tags and groups cannot contain `/`. There is no slash form: a call shaped like the old
 `Pin("home/home-1")`, or any tag/group containing `/`, is rejected with their `InvalidArgs`
@@ -377,7 +383,7 @@ restarting anything.
 
 | Name | When |
 |---|---|
-| `org.freedesktop.DBus.Error.InvalidArgs` | malformed signature, unknown/ambiguous tag or group, unknown mode, slash forms, wrong group membership |
+| `org.freedesktop.DBus.Error.InvalidArgs` | malformed signature, unknown/ambiguous tag, a tag outside the named group, unknown mode, slash forms, wrong group membership |
 | `org.freedesktop.DBus.Error.Unavailable` | the target unit or feature is not configured (no `proxy-suite-route-mode@<mode>` unit, no systemd/supervisor, no proxy-ctl) |
 | `org.freedesktop.DBus.Error.AccessDenied` | the caller lacks the scope or is in no userControl group |
 | `org.freedesktop.DBus.Error.Failed` | a genuine unexpected failure in systemd or the backend; the body says which command failed |
@@ -645,8 +651,8 @@ route-mode writer's `default` plus four explicit modes against a temp state file
    from `outbound-endpoints.json` only; a TUN-only host without that file reports
    `degraded: true` with per-tag `endpoints-unavailable`.
 2. **Group pins — resolved, final.** `Pin(tag, group)` is the two-argument signature. The
-   old slash form `"group/member"` is rejected, not parsed; an empty `group` pins a
-   top-level tag, an empty `tag` unpins a group, both empty unpin everything.
+   old slash form `"group/member"` is rejected, not parsed; an empty or unknown
+   `group` pins a top-level tag, an empty `tag` unpins a group, both empty unpin everything.
 3. **Per-app TUN** — deferred: per-app is per-invocation and stays CLI-only in schema 1.
 4. **Actions that are not switches** — deferred: `restart`, `subscription update`,
    `tor newnym`, `killswitch off` are not in the eight schema-1 methods.

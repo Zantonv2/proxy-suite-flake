@@ -153,12 +153,16 @@ in
           "urltest"
           "selector"
         ];
-        default = "failover";
-        description = "How the \"warp\" group of several devices picks one; see `proxy.groups`.";
+        default = "selector";
+        description = ''
+          How the "warp" group of several devices picks one; see `proxy.groups`. The default
+          stays on the first device: automatic movement is opt-in, so nothing rotates behind
+          the user's back.
+        '';
       };
       failback = mkOption {
         type = types.bool;
-        default = true;
+        default = false;
         description = "With \"failover\": go back to an earlier device once it works again.";
       };
     };

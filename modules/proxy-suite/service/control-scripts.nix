@@ -42,6 +42,63 @@ let
   ];
   restartActiveConfigConsumersBlock = restartActiveBlock ([ "proxy-suite-socks" ] ++ tunConsumers);
 
+  # The tag the running config dials, canonicalized, so a subscription refresh can tell
+  # whether it touched the connection the user is on. Kept here (not in the cache template)
+  # because it reads the same outbounds inventory proxy-ctl reads.
+  selectionFingerprintBlock = ''
+    _proxy_suite_selected_tag() {
+      local tag next seen=""
+      [ -r "${outboundInventoryFile}" ] || return 0
+      tag=$(${jq} -r '
+        . as $inv
+        | ($inv.pinned // "") as $pinned
+        | if $pinned != "" then $pinned
+          else ([$inv.top[]? | . as $t
+                 | select((($inv.excluded // []) | index([$t])) == null)
+                 | select((($inv.disabled // []) | index([$t])) == null)]
+                | .[0] // "")
+          end' "${outboundInventoryFile}" 2>/dev/null) || return 0
+      while [ -n "$tag" ]; do
+        next=$(${jq} -r --arg t "$tag" '
+          (.groups[$t]? // null) as $g
+          | if $g == null then ""
+            else (($g.pinned // "") as $p | if $p != "" then $p else (($g.members // [])[0] // "") end)
+            end' "${outboundInventoryFile}" 2>/dev/null) || break
+        [ -n "$next" ] || break
+        case " $seen " in *" $tag "*) break ;; esac
+        seen="$seen $tag"
+        tag="$next"
+      done
+      printf '%s' "$tag"
+    }
+
+    # The cache entry for tag as the caches are now. Empty for a declared or runtime
+    # outbound, which a subscription refresh cannot have changed.
+    _proxy_suite_cached_outbound() {
+      local tag="$1" f entry
+      for f in "$SUB_CACHE_DIR"/*.json; do
+        [ -e "$f" ] || continue
+        entry=$(${jq} -c --arg t "$tag" '
+          if type == "array" then (.[] | select(.tag == $t))
+          elif type == "object" then
+            ((.singBox // [])[] | select(.tag == $t)),
+            ((.xray // [])[] | select(.tag == $t))
+          else empty end' "$f" 2>/dev/null) || continue
+        [ -n "$entry" ] || continue
+        printf '%s\n' "$entry"
+        return 0
+      done
+    }
+
+    _proxy_suite_selection_fingerprint() {
+      local tag entry
+      tag=$(_proxy_suite_selected_tag) || return 0
+      [ -n "$tag" ] || return 0
+      entry=$(_proxy_suite_cached_outbound "$tag")
+      printf '%s\t%s' "$tag" "$(printf '%s\n' "$entry" | ${jq} -cS . 2>/dev/null)"
+    }
+  '';
+
   # $1 mode, $2 optional tag:
   #   "due"  (the timer's unit, proxy-suite-subscription-refresh): only the subscriptions
   #          whose interval has run out.
@@ -55,7 +112,14 @@ let
     SUB_UPDATE_TAG="''${2:-}"
     FAILED=0
     ${subscriptionCacheHelpersBlock}
+    ${selectionFingerprintBlock}
     TEST_DIR=""
+    # What the running config dials before the fetch. Compared after it, so a cache change
+    # that leaves the selected server alone does not restart (and drop) the connection.
+    SELECTION_BEFORE=""
+    if [ "$SUB_UPDATE_MODE" != test ]; then
+      SELECTION_BEFORE=$(_proxy_suite_selection_fingerprint || true)
+    fi
     case "$SUB_UPDATE_MODE" in
       tag | test)
         [ -n "$SUB_UPDATE_TAG" ] || {
@@ -64,6 +128,12 @@ let
         }
         ;;
     esac
+    # A boot refresh is best-effort: a dead provider, an invalid spool or a slow body must
+    # not fail the unit or outlive its timer. Keep the previous cache and exit 0.
+    if [ "$SUB_UPDATE_MODE" = boot ]; then
+      set +e
+      trap 'exit 0' EXIT
+    fi
     if [ "$SUB_UPDATE_MODE" = test ]; then
       # A private cache: a test must not touch what the running config reads.
       TEST_DIR="$(${pkgs.coreutils}/bin/mktemp -d "''${TMPDIR:-/tmp}/proxy-suite-subscription-test.XXXXXX")"
@@ -97,7 +167,15 @@ let
     # and a restart drops every connection through the proxy, the inbounds' users' included. A
     # failed subscription keeps its old cache, so the others' changes still apply.
     if [ "$SUB_CACHE_CHANGED" -eq 1 ]; then
-      ${restartActiveConfigConsumersBlock}
+      SELECTION_AFTER=$(_proxy_suite_selection_fingerprint || true)
+      if [ -n "$SELECTION_BEFORE" ] && [ "$SELECTION_BEFORE" = "$SELECTION_AFTER" ]; then
+        # The caches changed, but not the outbound this connection is on. A restart would
+        # only drop it, so keep the running config; the new entries appear when the proxy
+        # is next restarted (rebuild, switch backend, explicit restart).
+        echo "proxy-suite: subscriptions changed; the selected outbound did not, so the proxy is not restarted" >&2
+      else
+        ${restartActiveConfigConsumersBlock}
+      fi
     fi
     # At boot every subscription is refetched before the proxy reads its cache, so a server
     # the provider added or removed is seen without waiting for the timer. A dead provider is
@@ -338,17 +416,17 @@ let
         STRATEGY=$(${jq} -r --arg g "$group" '.groups[$g].strategy // ""' "${outboundInventoryFile}" 2>/dev/null || true)
         if [ -z "$member" ]; then
           rm -f "${groupPinsDir}/$group"
+          if [ -f "${outboundInventoryFile}" ]; then
+            INVENTORY_TMP=$(mktemp "${outboundInventoryFile}.XXXXXX")
+            ${jq} --arg g "$group" '.groups[$g].pinned = ""' "${outboundInventoryFile}" > "$INVENTORY_TMP"
+            chmod 644 "$INVENTORY_TMP"
+            mv -f "$INVENTORY_TMP" "${outboundInventoryFile}"
+          fi
           # A failover group is picked again by the watcher, a selector stays where it is; a
           # urltest group only becomes one again with a restart, the TUN backends' with it.
           if [ "$STRATEGY" = urltest ]; then
             ${restartActiveConfigConsumersBlock}
           else
-            if [ -f "${outboundInventoryFile}" ]; then
-              INVENTORY_TMP=$(mktemp "${outboundInventoryFile}.XXXXXX")
-              ${jq} --arg g "$group" '.groups[$g].pinned = ""' "${outboundInventoryFile}" > "$INVENTORY_TMP"
-              chmod 644 "$INVENTORY_TMP"
-              mv -f "$INVENTORY_TMP" "${outboundInventoryFile}"
-            fi
             ${restartActiveBlock tunConsumers}
           fi
           exit 0
@@ -364,6 +442,17 @@ let
         fi
         mkdir -p "${groupPinsDir}"
         printf '%s\n' "$member" > "${groupPinsDir}/$group"
+        # Same as the top-level pin: the inventory a front end reads carries the choice
+        # before the live switch or restart, never only after it.
+        if [ -f "${outboundInventoryFile}" ]; then
+          INVENTORY_TMP=$(mktemp "${outboundInventoryFile}.XXXXXX")
+          if ${jq} --arg g "$group" --arg t "$member" '.groups[$g].pinned = $t' "${outboundInventoryFile}" > "$INVENTORY_TMP"; then
+            chmod 644 "$INVENTORY_TMP"
+            mv -f "$INVENTORY_TMP" "${outboundInventoryFile}"
+          else
+            rm -f "$INVENTORY_TMP"
+          fi
+        fi
         CLASH_SECRET_FILE="$(dirname "${outboundInventoryFile}")/clash-secret"
         CLASH_SECRET=""
         [ ! -r "$CLASH_SECRET_FILE" ] || CLASH_SECRET=$(${pkgs.coreutils}/bin/tr -d '\r\n' < "$CLASH_SECRET_FILE")
@@ -371,12 +460,7 @@ let
           -H "Content-Type: application/json" \
           -H @<(printf 'Authorization: Bearer %s\n' "$CLASH_SECRET") \
           -d "$(${jq} -cn --arg name "$member" '{name:$name}')" >/dev/null 2>&1; then
-          if [ -f "${outboundInventoryFile}" ]; then
-            INVENTORY_TMP=$(mktemp "${outboundInventoryFile}.XXXXXX")
-            ${jq} --arg g "$group" --arg t "$member" '.groups[$g].pinned = $t' "${outboundInventoryFile}" > "$INVENTORY_TMP"
-            chmod 644 "$INVENTORY_TMP"
-            mv -f "$INVENTORY_TMP" "${outboundInventoryFile}"
-          fi
+          # The inventory already carries the group pin (written above).
           ${restartActiveBlock tunConsumers}
           exit 0
         fi
@@ -387,6 +471,15 @@ let
 
     if [ -z "$tag" ]; then
       rm -f "${pinnedOutboundFile}"
+      if [ -f "${outboundInventoryFile}" ]; then
+        INVENTORY_TMP=$(mktemp "${outboundInventoryFile}.XXXXXX")
+        if ${jq} '.pinned = ""' "${outboundInventoryFile}" > "$INVENTORY_TMP"; then
+          chmod 644 "$INVENTORY_TMP"
+          mv -f "$INVENTORY_TMP" "${outboundInventoryFile}"
+        else
+          rm -f "$INVENTORY_TMP"
+        fi
+      fi
     else
       tag=$(_proxy_suite_pin_name "$tag" '(.tags // [])[], (.groups // {} | keys[])')
       # The inventory only exists once the proxy has run. Without it there is
@@ -409,6 +502,18 @@ let
       esac
       mkdir -p "$(dirname "${pinnedOutboundFile}")"
       printf '%s\n' "$tag" > "${pinnedOutboundFile}"
+      # Record the pin in the inventory the front ends read at once: a live switch skips
+      # the restart that would rewrite it, and a restart that is still running must not
+      # leave Status reporting an empty pinnedTag after a successful select.
+      if [ -f "${outboundInventoryFile}" ]; then
+        INVENTORY_TMP=$(mktemp "${outboundInventoryFile}.XXXXXX")
+        if ${jq} --arg t "$tag" '.pinned = $t' "${outboundInventoryFile}" > "$INVENTORY_TMP"; then
+          chmod 644 "$INVENTORY_TMP"
+          mv -f "$INVENTORY_TMP" "${outboundInventoryFile}"
+        else
+          rm -f "$INVENTORY_TMP"
+        fi
+      fi
       # Live switch when the running config exposes a selector; the persisted pin
       # is what keeps it after the next restart.
       CLASH_SECRET_FILE="$(dirname "${outboundInventoryFile}")/clash-secret"
@@ -419,18 +524,8 @@ let
         -H "Content-Type: application/json" \
         -H @<(printf 'Authorization: Bearer %s\n' "$CLASH_SECRET") \
         -d "$(${jq} -cn --arg name "$tag" '{name:$name}')" >/dev/null 2>&1; then
-        # A live switch skips the restart that rewrites the inventory, and the pin
-        # is only ever read from there: without this the outbound reads as merely
-        # current, and the front ends offer no unpin until the next restart.
-        if [ -f "${outboundInventoryFile}" ]; then
-          INVENTORY_TMP=$(mktemp "${outboundInventoryFile}.XXXXXX")
-          if ${jq} --arg t "$tag" '.pinned = $t' "${outboundInventoryFile}" > "$INVENTORY_TMP"; then
-            chmod 644 "$INVENTORY_TMP"
-            mv -f "$INVENTORY_TMP" "${outboundInventoryFile}"
-          else
-            rm -f "$INVENTORY_TMP"
-          fi
-        fi
+        # The inventory already carries the pin (written above), so a front end sees it
+        # whether the selector switched live or the restart below rebuilds the config.
         ${restartActiveBlock tunConsumers}
         exit 0
       fi

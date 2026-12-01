@@ -656,13 +656,21 @@ class GroupWatchTest(EnvTest):
         self.step(1, hinted=["warp-2"])
         self.assertEqual(self.nows["warp"], "warp-1")  # nothing works: no flapping
 
-    def test_failover_selection_and_nested_groups(self):
+    def test_failover_selection_is_never_watched(self):
         self.inventory.update(selection="failover", top=["warp", "de", "tor"], excluded=["tor"])
-        self.assertEqual(list(ctl.GroupWatch.watched(self.inventory)), ["warp", "proxy"])
-        self.assertEqual(ctl.GroupWatch.inner_first({"proxy": {"members": ["warp", "de"]}, "warp": {"members": ["warp-1"]}}), ["warp", "proxy"])
+        # The top level used to be injected as a watched "proxy" group: one failed test
+        # moved it (auto -> home) and failback moved it back, dropping every connection.
+        # Only explicitly configured groups are watched now.
+        self.assertEqual(list(ctl.GroupWatch.watched(self.inventory)), ["warp"])
+        self.assertEqual(
+            ctl.GroupWatch.inner_first(
+                {"proxy": {"members": ["warp", "de"]}, "warp": {"members": ["warp-1"]}}
+            ),
+            ["warp", "proxy"],
+        )
         self.working["warp"] = False
         self.step(0, hinted=["warp"])
-        self.assertEqual(self.nows["proxy"], "de")
+        self.assertEqual(self.nows["proxy"], "warp")
 
     def test_urltest_groups_are_only_asked_to_test_again(self):
         self.inventory["groups"]["warp"]["strategy"] = "urltest"
@@ -3809,6 +3817,90 @@ class StatusSnapshotTest(EnvTest):
         self.assertIsInstance(data["zapret"]["learned"], int)
         self.assertEqual(data["zapret"]["learned"], 12)
         self.assertEqual(data["zapret"]["learnedText"], "12 learned")
+
+    def test_status_json_current_falls_back_to_the_pin_when_clash_is_silent(self):
+        units = {"proxy-suite-socks": "active"}
+        self.patch("_unit_states", lambda names: {u: s for u, s in units.items() if u in names})
+        self.patch(
+            "_outbound_inventory",
+            lambda: {"pinned": "sub2-Германия-2", "groups": {}, "top": ["sub2-Германия-2"]},
+        )
+        self.patch("_outbound_current", lambda: "")
+        self.patch("_status_outbound", lambda *args: "")
+        self.patch("_status_autoproxy", lambda: "")
+        self.patch("_status_zapret", lambda: "")
+        data = json.loads(ok(ctl.cmd_status, "--json"))
+        # A successful select must not read back empty while Clash is between answers.
+        self.assertEqual(data["pinnedTag"], "sub2-Германия-2")
+        self.assertEqual(data["currentTag"], "sub2-Германия-2")
+
+    def test_status_json_current_resolves_the_server_under_a_group_pick(self):
+        units = {"proxy-suite-socks": "active"}
+        self.patch("_unit_states", lambda names: {u: s for u, s in units.items() if u in names})
+        self.patch(
+            "_outbound_inventory",
+            lambda: {
+                "pinned": "",
+                "top": ["home"],
+                "tags": ["home", "home-1"],
+                "groups": {"home": {"members": ["home-1"], "pinned": ""}},
+                "excluded": [],
+                "disabled": [],
+            },
+        )
+        self.patch("_outbound_current", lambda: "home")
+        self.patch("_group_nows", lambda: {"home": "home-1"})
+        self.patch("_status_outbound", lambda *args: "")
+        self.patch("_status_autoproxy", lambda: "")
+        self.patch("_status_zapret", lambda: "")
+        data = json.loads(ok(ctl.cmd_status, "--json"))
+        # currentTag names the selected server, not the selector that holds it.
+        self.assertEqual(data["currentTag"], "home-1")
+        self.assertEqual(data["currentGroup"], "home")
+
+    def test_status_json_current_falls_back_to_the_first_selected_server(self):
+        units = {"proxy-suite-socks": "inactive"}
+        self.patch("_unit_states", lambda names: {u: s for u, s in units.items() if u in names})
+        self.patch(
+            "_outbound_inventory",
+            lambda: {
+                "pinned": "",
+                "top": ["home", "warp-exit"],
+                "tags": ["home", "home-1", "warp-exit"],
+                "groups": {"home": {"members": ["home-1"], "pinned": ""}},
+                "excluded": ["warp-exit"],
+                "disabled": [],
+            },
+        )
+        self.patch("_outbound_current", lambda: "")
+        self.patch("_group_nows", lambda: {})
+        self.patch("_status_outbound", lambda *args: "")
+        self.patch("_status_autoproxy", lambda: "")
+        self.patch("_status_zapret", lambda: "")
+        data = json.loads(ok(ctl.cmd_status, "--json"))
+        self.assertEqual(data["currentTag"], "home-1")
+        self.assertEqual(data["currentGroup"], "home")
+
+    def test_outbound_tree_shows_each_tag_once_and_drops_phantoms(self):
+        inventory = {
+            "tags": ["home", "home-1", "us", "us-1"],
+            "top": ["home", "us"],
+            "groups": {
+                "home": {"members": ["home-1"]},
+                "us": {"members": ["home-1", "us-1", "gone"]},
+            },
+        }
+        # home-1 belongs to both groups: shown under the first, never twice. "gone" was
+        # removed from its subscription but still sits in a stale group: no phantom row.
+        self.assertEqual(
+            ctl._outbound_tree(inventory),
+            [
+                (0, "home", ""),
+                (1, "home-1", "home"),
+                (0, "us", ""),
+                (1, "us-1", "us"),
+            ],
+        )
 
     def test_unit_states_by_id(self):
         blocks = "Id=proxy-suite-tun.service\nLoadState=loaded\nActiveState=failed\n\nId=proxy-suite-socks.service\nLoadState=loaded\nActiveState=active\n"

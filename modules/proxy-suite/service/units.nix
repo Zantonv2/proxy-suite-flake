@@ -934,49 +934,47 @@ let
       };
     }
     {
-      # At boot, refetch every declared and runtime subscription once, before the proxy reads
-      # the caches: a server the provider added or removed is seen at once, not after the timer.
-      # Ordered before the backends so their start script reads the fresh cache; a dead
-      # provider keeps its previous cache and never fails the boot (the updater's boot mode
-      # exits 0).
+      # Refetch every declared and runtime subscription once after boot. Timer-driven, not
+      # Before=socks/tun: a dead or trickling provider must never hold a backend restart or a
+      # switch-to-configuration, which is exactly what froze the rebuild. The updater's boot
+      # mode keeps the previous cache on failure, exits 0, and restarts socks/tun itself when
+      # the cache changed, so the proxy converges a moment later.
       enable = proxyEnabled && (socksEnabled || proxyCfg.autostart != null);
       name = "proxy-suite-subscription-boot";
-      value =
-        (mkOneshotService {
-          description = "Refresh every proxy-suite subscription at boot";
-          after = [ "network-online.target" ];
-          wants = [ "network-online.target" ];
-          wantedBy = [ "multi-user.target" ];
-          execStart = "${scripts.subscriptionUpdateScript} boot";
-          stateDirectory = "proxy-suite";
-          extraServiceConfig = {
-            RemainAfterExit = false;
-          }
-          // spoolReaderSandbox [ ];
-        })
-        // {
-          before = [
-            "${serviceNames.socks}.service"
-            "${serviceNames.tun}.service"
-            "${serviceNames.perAppTun}.service"
-          ];
-        };
+      value = mkOneshotService {
+        description = "Refresh every proxy-suite subscription once after boot";
+        after = [
+          "network-online.target"
+          "${serviceNames.socks}.service"
+        ];
+        wants = [ "network-online.target" ];
+        execStart = "${scripts.subscriptionUpdateScript} boot";
+        stateDirectory = "proxy-suite";
+        extraServiceConfig = {
+          RemainAfterExit = true;
+          # Hard bounds: the timer can fire again, but a stuck fetch cannot outlive them.
+          TimeoutStartSec = "180s";
+          TimeoutStopSec = "20s";
+        }
+        // spoolReaderSandbox [ ];
+      };
     }
     {
       # One-shot latency pass after the local proxy is up: TCP/TLS-probe every server once,
-      # directly, and record it for Status/Outbounds. It never switches anything and never
-      # holds the boot: the command bounds each connect itself and exits 0.
+      # directly, and record it for Status/Outbounds. Timer-driven and After=socks; never
+      # Before, never WantedBy a target, so it cannot gate socks/tun or a rebuild. The command
+      # bounds each connect itself and exits 0.
       enable = proxyEnabled && socksEnabled;
       name = "proxy-suite-outbound-boot-test";
       value = mkOneshotService {
-        description = "Ping every proxy-suite outbound once at boot";
+        description = "Ping every proxy-suite outbound once after boot";
         after = [ "${serviceNames.socks}.service" ];
-        wantedBy = [ "multi-user.target" ];
         execStart = scripts.bootPingScript;
         extraServiceConfig = {
-          RemainAfterExit = false;
-          # A few dead servers must not hold multi-user.target.
+          RemainAfterExit = true;
+          # A few dead servers must not hold the timer or a rebuild.
           TimeoutStartSec = "90s";
+          TimeoutStopSec = "15s";
           # The delays file lives beside the inventory the socks unit made.
           ReadWritePaths = [ "-${socksRuntimeDir}" ];
         }
@@ -1150,6 +1148,36 @@ let
           # OnActiveSec, not OnBootSec: see the autoProxy timer.
           OnActiveSec = "5m";
           OnUnitActiveSec = "5m";
+        };
+      };
+    }
+    # The two boot-only passes are timer-triggered: switch-to-configuration starts a timer,
+    # not the network work, so a rebuild can never wait on a subscription fetch or a probe.
+    {
+      enable = proxyEnabled && (socksEnabled || proxyCfg.autostart != null);
+      name = "proxy-suite-subscription-boot";
+      value = {
+        description = "Refresh every proxy-suite subscription once after boot";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          Unit = "proxy-suite-subscription-boot.service";
+          # OnActiveSec, not OnBootSec: a restarted timer still fires.
+          OnActiveSec = "30s";
+          AccuracySec = "5s";
+        };
+      };
+    }
+    {
+      enable = proxyEnabled && socksEnabled;
+      name = "proxy-suite-outbound-boot-test";
+      value = {
+        description = "Ping every proxy-suite outbound once after boot";
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          Unit = "proxy-suite-outbound-boot-test.service";
+          # OnActiveSec, not OnBootSec: a restarted timer still fires.
+          OnActiveSec = "1min";
+          AccuracySec = "5s";
         };
       };
     }

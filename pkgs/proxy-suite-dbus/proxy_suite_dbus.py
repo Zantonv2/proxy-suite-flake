@@ -520,6 +520,7 @@ def mark_rows(
     current = current if isinstance(current, str) else ""
     if not pinned:
         pinned = str(inventory.get("pinned") or "")
+    current_marked = False
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -533,7 +534,11 @@ def mark_rows(
             pinned_here = isinstance(group, dict) and tag == str(group.get("pinned") or "")
         else:
             pinned_here = bool(pinned) and tag == pinned
-        current_here = bool(current) and tag == current
+        # One selected server, one current row: a duplicate row set must not paint the
+        # same tag current more than once.
+        current_here = bool(current) and tag == current and not current_marked
+        if current_here:
+            current_marked = True
         disabled_here = tag in disabled or row.get("disabled") is True
         row["pinned"] = bool(pinned_here)
         row["current"] = bool(current_here)
@@ -579,14 +584,25 @@ def structured_status(status: Any) -> Any:
 
 
 def fallback_rows(inventory: dict[str, Any]) -> list[dict[str, Any]]:
-    """Minimal Outbounds rows from an inventory when proxy-ctl cannot answer."""
+    """Minimal Outbounds rows from an inventory when proxy-ctl cannot answer.
+
+    Each tag is shown once (under the first group that holds it), and a member no longer
+    in the inventory's tags is left out: one selected server must not appear as several
+    current rows, and a removed subscription entry must not survive as a phantom.
+    """
     groups = inventory.get("groups") or {}
     pinned = inventory.get("pinned") or ""
     sources = inventory.get("sources") or {}
     disabled = set(inventory.get("disabled") or [])
+    tags = inventory.get("tags") or []
+    known = {str(t) for t in tags} | {str(g) for g in groups} if tags else None
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
 
     def walk(tag: str, depth: int, parent: str, path: tuple[str, ...]) -> None:
+        if tag in seen:
+            return
+        seen.add(tag)
         group = groups.get(tag)
         if isinstance(group, dict):
             chosen = group.get("pinned") or ""
@@ -621,12 +637,15 @@ def fallback_rows(inventory: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(group, dict) or tag in path:
             return
         for member in group.get("members") or []:
-            if isinstance(member, str):
+            member = str(member) if isinstance(member, str) else ""
+            if member and (known is None or member in known):
                 walk(member, depth + 1, tag, (*path, tag))
 
-    for tag in inventory.get("top") or inventory.get("tags") or []:
-        if isinstance(tag, str):
-            walk(tag, 0, "", ())
+    for raw in inventory.get("top") or tags:
+        tag = str(raw) if isinstance(raw, str) else ""
+        if not tag or (known is not None and tag not in known):
+            continue
+        walk(tag, 0, "", ())
     return rows
 
 
@@ -1048,11 +1067,30 @@ def pin_argv(tag: str, group: str) -> list[str]:
     return ["proxy", "pin", tag, "--in", group]
 
 
+def resolve_pin_group(config: Config, group: str) -> str:
+    """The group Pin actually writes to; "" when the running backend has no such group.
+
+    The home/whitelist/auto autogroups are gone, but a front end from an older generation
+    may still name one. The server the caller picked is what matters: a stale group name
+    resolves to the top-level pin instead of refusing the select and leaving pinnedTag and
+    currentTag empty. An empty group is already a top-level pin.
+    """
+    if not group:
+        return ""
+    inventory = read_inventory(config, "proxy-suite-socks")
+    if inventory is None:
+        # Nothing to check against: a group the script cannot name would be a refusal, and
+        # the top-level pin is the direct server select this call means.
+        return ""
+    return group if group in (inventory.get("groups") or {}) else ""
+
+
 def validate_pin(config: Config, tag: str, group: str) -> None:
-    """Unknown groups and members are the caller's mistake, not a backend failure.
+    """Unknown members and tags are the caller's mistake, not a backend failure.
 
     The inventory is the same one the pin script checks; when it is absent (no socks
     backend has run yet) the script stays authoritative and its error is a Failed.
+    A group that is absent is resolved by resolve_pin_group before this runs.
     """
     if "/" in tag or "/" in group:
         return  # pin_argv rejects the grammar with InvalidArgs.
@@ -1062,8 +1100,6 @@ def validate_pin(config: Config, tag: str, group: str) -> None:
     groups = inventory.get("groups") or {}
     tags = set(inventory.get("tags") or []) | set(inventory.get("top") or [])
     if group:
-        if group not in groups:
-            raise InvalidArgs(f"unknown group '{group}'")
         if tag and tag not in (groups[group].get("members") or []):
             raise InvalidArgs(f"'{tag}' is not a member of group '{group}'")
     elif tag and tag not in tags and tag not in groups:
@@ -1071,6 +1107,9 @@ def validate_pin(config: Config, tag: str, group: str) -> None:
 
 
 def pin_sync(config: Config, tag: str, group: str) -> None:
+    # A removed autogroup ("auto", "home" from an older generation) must still select the
+    # server the caller named: resolve it to the top-level pin, never refuse it.
+    group = resolve_pin_group(config, group)
     validate_pin(config, tag, group)
     argv = pin_argv(tag, group)
     _out, error = run_proxy_ctl(config, argv, timeout=WRITE_TIMEOUT)

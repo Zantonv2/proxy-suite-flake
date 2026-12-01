@@ -186,7 +186,7 @@ Changes and secrets need root or the userControl group.
   proxy groups members <tag> set [member...]
                                          exactly these members, in this order
   proxy groups strategy <tag> failover|urltest|selector
-  proxy groups test [tag|all] [--json]   the backend's delay test of every member
+  proxy groups test [tag|all] [--json]   a direct latency test of every member
   proxy priority [list]                  the top level in the order it is picked in
   proxy priority <tag> <n>|up|down|--clear
                                          lower goes first; up/down renumbers the top level
