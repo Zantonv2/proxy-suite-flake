@@ -52,6 +52,10 @@ let
       # xray-dns-in inbound. Those names are our servers, so they must not ride the tunnel
       # that needs them: answer them from the direct resolver.
       xrayDnsBridge ? false,
+      # Per-app pin DNS: servers whose detour is a pin selector, and the rules
+      # that send a pinned app's queries to them (so DNS follows its exit).
+      extraDnsServers ? [ ],
+      extraDnsRules ? [ ],
     }:
     let
       onionFakeIp = derived.torRouteOnion && onionFakeIpInbounds != [ ];
@@ -61,6 +65,7 @@ let
         (mkDnsServer "remote" proxyCfg.dns.remote "proxy")
         (mkDnsServer "local" proxyCfg.dns.local localDetour)
       ]
+      ++ extraDnsServers
       ++ map (
         ob:
         mkDnsServer (constants.awgDnsServerTag ob.tag) proxyCfg.dns.remote null
@@ -77,12 +82,16 @@ let
       ++ proxyCfg.dns.singBox.servers;
       # The route mode keeps the user's rules and fake IP, and may drop what sits between.
       rules =
+        # Per-app pins first: a pinned app's DNS follows the same selector as its
+        # traffic (needed on LTE, where only the whitelist exit resolves), not the
+        # global `proxy` exit.
+        extraDnsRules
         # Ahead of every other rule, user ones included. The only client of this loopback
         # inbound is the XRay sidecar, and every name it asks for is one of our own servers:
         # answering through "local" (detour null, so it escapes the TUN) breaks the recursion
         # where the tunnel's servers could only be resolved through the tunnel. The trade-off
         # is that the direct resolver sees those server hostnames, as it does on pure XRay.
-        lib.optional xrayDnsBridge {
+        ++ lib.optional xrayDnsBridge {
           inbound = [ "xray-dns-in" ];
           server = "local";
         }
@@ -156,6 +165,7 @@ let
     let
       slots = lib.genList (slot: slot) count;
       tag = slot: "proxy-suite-pin-${route}-${toString slot}";
+      dnsTag = slot: "proxy-suite-pin-${route}-dns-${toString slot}";
       udp = derived.mitmUdpEnabled;
       selector = name: {
         type = "selector";
@@ -166,6 +176,14 @@ let
     in
     {
       inherit route;
+      # DNS that follows the pin: one server per slot, detouring through the
+      # slot's selector, and a rule sending that slot's source to it. The pin
+      # selector is switched to the app's outbound before the app starts, so a
+      # pinned app resolves names through the same exit as its traffic.
+      dnsServers = lib.concatMap (slot: [
+        (mkDnsServer (dnsTag slot) proxyCfg.dns.remote (tag slot))
+      ]) slots;
+      dnsRules = lib.concatMap (slot: [ (match slot // { server = dnsTag slot; }) ]) slots;
       rules = lib.concatMap (
         slot:
         lib.optionals udp [
@@ -255,6 +273,9 @@ let
             localDetour = if forceLocalDnsViaProxy then "proxy" else null;
             inherit useOutboundRoutingMark fakeIp;
             xrayDnsBridge = enableXrayDnsBridge;
+            # Per-app pins: DNS from a pinned app follows the pin selector.
+            extraDnsServers = lib.optionals (pins != null) pins.dnsServers;
+            extraDnsRules = lib.optionals (pins != null) pins.dnsRules;
             onionFakeIpInbounds =
               lib.optional enableTun "tun-in"
               ++ lib.optionals enableTProxy ([ "tproxy-in" ] ++ lib.optional proxyCfg.ipv6 "tproxy-in6");

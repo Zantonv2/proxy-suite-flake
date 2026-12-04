@@ -124,6 +124,25 @@ in
       true
     )
 
+    # -- perAppRouting: a pinned app's DNS follows the same pin selector as its traffic,
+    # not the global proxy exit (needed on LTE, where only the whitelist exit resolves) --
+    (
+      let
+        # Slot 0's source, which its packets are SNATed to as they enter the TUN.
+        source = "172.20.1.2/32";
+        dnsTag = "proxy-suite-pin-tun-dns-0";
+        server = dnsServerByTag perAppRoutingTunConfig dnsTag;
+        rule = builtins.head (
+          builtins.filter (
+            item: (item ? source_ip_cidr) && builtins.elem source item.source_ip_cidr
+          ) perAppRoutingTunConfig.dns.rules
+        );
+      in
+      assert server.detour == "proxy-suite-pin-tun-0";
+      assert rule.server == dnsTag;
+      true
+    )
+
     # -- perAppRouting: app TUN uses local domain resolver and avoids global auto-routing --
     (ok (perAppRoutingTunConfig.route.default_domain_resolver == "local"))
 
